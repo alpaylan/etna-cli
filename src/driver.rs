@@ -23,6 +23,31 @@ use crate::experiment::{CexSource, ExperimentMetadata, InputSource, Mode, Target
 
 type Object = Map<String, Value>;
 
+/// Returned when a run stops because its job was cancelled. Callers that
+/// collect per-task failures let this one through instead.
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Job cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+pub(crate) fn is_cancelled(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Cancelled>().is_some()
+}
+
+pub(crate) fn check_cancelled(cancel_flag: &Option<Arc<RwLock<bool>>>) -> anyhow::Result<()> {
+    if let Some(flag) = cancel_flag {
+        if flag.read().map(|f| *f).unwrap_or(false) {
+            tracing::info!("Job cancelled, stopping experiment");
+            return Err(anyhow::Error::new(Cancelled));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct RunConfig {
     pub(crate) experiment_name: String,
@@ -96,6 +121,15 @@ pub(crate) fn load_workload(
     })
 }
 
+/// A test-file param as it is substituted into a command. A JSON string is
+/// its contents: `Value::to_string` would keep the quotes and pass `"10"`.
+fn param_value_to_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Non-string entries (e.g. `witnesses`) are metadata, not template params.
 fn task_to_strings(task: &HashMap<String, serde_json::Value>) -> HashMap<String, String> {
     task.iter()
@@ -124,11 +158,17 @@ fn metric_matches<'a>(
             .get("workload")
             .is_some_and(|v| v.as_str() == Some(w))
     });
+    // The stored set must equal the requested one. A subset check made a
+    // stored `[]` (the unmutated baseline) match every mutated test, and
+    // `["a"]` match `["a", "b"]`, so those runs were skipped as done.
     let mutations_match = mutations.is_none_or(|muts| {
         m.data.get("mutations").is_some_and(|v| {
             v.as_array().is_some_and(|arr| {
-                arr.iter()
-                    .all(|mv| mv.as_str().is_some_and(|s| muts.contains(&s.to_string())))
+                let stored: Option<std::collections::BTreeSet<&str>> =
+                    arr.iter().map(|mv| mv.as_str()).collect();
+                let wanted: std::collections::BTreeSet<&str> =
+                    muts.iter().map(String::as_str).collect();
+                stored.is_some_and(|stored| stored == wanted)
             })
         })
     });
@@ -276,17 +316,7 @@ pub(crate) fn run(
 
     tracing::trace!("Final params for step: {:?}", params);
 
-    let test_steps = test_steps
-        .iter()
-        .map(|step| step.realize(params, tags))
-        .collect::<Vec<_>>();
-
-    anyhow::ensure!(test_steps.iter().all(anyhow::Result::is_ok));
-
-    let test_steps = test_steps
-        .into_iter()
-        .flat_map(anyhow::Result::unwrap)
-        .collect::<Vec<_>>();
+    let test_steps = realize_steps(test_steps, params, tags)?;
 
     for step in &test_steps {
         tracing::trace!("Test step: {}", step);
@@ -381,6 +411,23 @@ pub(crate) fn run(
     }
 }
 
+/// Expand templates in `steps`, keeping the first error instead of
+/// reporting only that some step failed.
+fn realize_steps(
+    steps: &[Step],
+    params: &HashMap<String, String>,
+    tags: &HashMap<String, Vec<String>>,
+) -> anyhow::Result<Vec<Step>> {
+    let mut out = Vec::new();
+    for step in steps {
+        out.extend(
+            step.realize(params, tags)
+                .with_context(|| format!("Failed to realize step '{step}'"))?,
+        );
+    }
+    Ok(out)
+}
+
 /// Build the per-trial metric context shared across all modes.
 fn build_context(run_config: &RunConfig, trial: usize) -> Object {
     let mut ctx = serde_json::json!({
@@ -448,12 +495,7 @@ fn run_remaining_trials_sequential(
     cancel_flag: Option<Arc<RwLock<bool>>>,
 ) -> anyhow::Result<()> {
     for i in remaining_trials {
-        if let Some(ref flag) = cancel_flag {
-            if *flag.read().unwrap() {
-                tracing::info!("Job cancelled, stopping experiment");
-                anyhow::bail!("Job cancelled");
-            }
-        }
+        check_cancelled(&cancel_flag)?;
 
         tracing::trace!("running trial {}", i);
 
@@ -498,16 +540,11 @@ fn run_remaining_trials_parallel(
     );
     let short_circuit = run_config.short_circuit;
 
-    remaining_trials
+    match remaining_trials
         .par_iter()
         .copied()
         .try_for_each(|i| -> anyhow::Result<()> {
-            if let Some(ref flag) = cancel_flag {
-                if *flag.read().unwrap() {
-                    tracing::info!("Job cancelled, stopping experiment");
-                    anyhow::bail!("Job cancelled");
-                }
-            }
+            check_cancelled(&cancel_flag)?;
 
             tracing::trace!("running trial {}", i);
 
@@ -527,16 +564,12 @@ fn run_remaining_trials_parallel(
             }
 
             Ok(())
-        })
-        .map_err(|e| {
-            if e.downcast_ref::<EarlyStop>().is_some() {
-                anyhow::anyhow!("aborted remaining trials due to timeout short-circuit")
-            } else {
-                e
-            }
-        })?;
-
-    Ok(())
+        }) {
+        // A short-circuit is the expected outcome of a timeout, as in the
+        // sequential runner, not a failure.
+        Err(e) if e.downcast_ref::<EarlyStop>().is_some() => Ok(()),
+        other => other,
+    }
 }
 
 /// Cross-mode runner: iterates `producer.sample` → `consumer.test` until timeout or FoundBug.
@@ -589,24 +622,10 @@ fn run_cross(
                     anyhow::anyhow!("sampler '{}' returned no status without timing out", step)
                 })?;
 
-                let logs = {
-                    let mut mgr = mgr.lock().unwrap();
-                    log_process_lines(
-                        Some(status),
-                        &output.stdout,
-                        &output.stderr,
-                        mgr.require_store_mut()?,
-                        &run_config.experiment_hash,
-                        &context,
-                    )?
-                };
-
-                if logs.is_empty() {
-                    tracing::warn!("No logs collected from command '{}'", step);
-                }
-                for log in logs {
-                    tracing::debug!("log: {:?}", log);
-                }
+                // The sampler's stdout is the sample array, not a result:
+                // the cross-mode metric is recorded once the batch is tested.
+                tracing::debug!("sampler stdout: {}", output.stdout.join("\n"));
+                tracing::debug!("sampler stderr: {}", output.stderr.join("\n"));
 
                 let stdout = output.stdout.join("\n");
 
@@ -618,7 +637,12 @@ fn run_cross(
                     );
                     context.insert(
                         "error".to_owned(),
-                        Value::String(format!("sampler '{}' exited with status {}", step, status)),
+                        Value::String(format!(
+                            "sampler '{}' exited with status {}\nstderr: {}",
+                            step,
+                            status,
+                            output.stderr.join("\n")
+                        )),
                     );
                     let mut mgr = mgr.lock().unwrap();
                     mgr.require_store_mut()?.push(Metric {
@@ -834,13 +858,7 @@ fn run_consumer_test(
     tags: &HashMap<String, Vec<String>>,
     timeout: Duration,
 ) -> anyhow::Result<Object> {
-    let realized: Vec<Step> = steps
-        .iter()
-        .map(|s| s.realize(params, tags))
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    let realized = realize_steps(steps, params, tags)?;
 
     let mut last_stdout: Option<String> = None;
     for step in &realized {
@@ -994,17 +1012,8 @@ pub(crate) fn build(
     tags: &HashMap<String, Vec<String>>,
 ) -> anyhow::Result<()> {
     tracing::info!("running check commands...");
-    let setup_steps = setup_steps
-        .iter()
-        .map(|step| step.realize(params, tags))
-        .collect::<Vec<_>>();
-
-    anyhow::ensure!(setup_steps.iter().all(anyhow::Result::is_ok));
-
-    let setup_steps = setup_steps
-        .into_iter()
-        .flat_map(anyhow::Result::unwrap)
-        .collect::<Vec<_>>();
+    let setup_steps =
+        realize_steps(setup_steps, params, tags).context("Failed to realize setup steps")?;
 
     for step in setup_steps.iter() {
         tracing::debug!("running setup step: {}", step);
@@ -1045,17 +1054,8 @@ pub(crate) fn build(
     tracing::info!("check commands are successfull.");
     tracing::info!("running build commands...");
 
-    let build_steps = build_steps
-        .iter()
-        .map(|step| step.realize(params, tags))
-        .collect::<Vec<_>>();
-
-    anyhow::ensure!(build_steps.iter().all(anyhow::Result::is_ok));
-
-    let build_steps = build_steps
-        .into_iter()
-        .flat_map(anyhow::Result::unwrap)
-        .collect::<Vec<_>>();
+    let build_steps =
+        realize_steps(build_steps, params, tags).context("Failed to realize build steps")?;
 
     for step in build_steps.iter() {
         // Run the build command
@@ -1238,7 +1238,7 @@ pub(crate) fn run_experiment(
         if let Some(params_) = &test.params {
             for (key, value) in params_.iter() {
                 tracing::trace!("Adding test parameter: {} = {}", key, value);
-                base_params.insert(key.clone(), value.to_string());
+                base_params.insert(key.clone(), param_value_to_string(value));
             }
         }
 
@@ -1352,14 +1352,9 @@ pub(crate) fn run_experiment(
 
         let experiment_hash = experiment.hash()?;
 
+        let mut task_failures = Vec::new();
         for task in test.tasks.iter() {
-            // Check cancellation before each task
-            if let Some(ref flag) = cancel_flag {
-                if *flag.read().unwrap() {
-                    tracing::info!("Job cancelled, stopping experiment");
-                    anyhow::bail!("Job cancelled");
-                }
-            }
+            check_cancelled(&cancel_flag)?;
 
             let task_strings = task_to_strings(task);
             let mut params = base_params.clone();
@@ -1370,11 +1365,14 @@ pub(crate) fn run_experiment(
                 counterexample: CexSource::FromTask,
             } = &test.mode
             {
-                let cex = task_strings.get("counterexample").cloned().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Shrink mode with CexSource::FromTask requires task to have a 'counterexample' field"
-                    )
-                })?;
+                let Some(cex) = task_strings.get("counterexample").cloned() else {
+                    tracing::error!("Task {:?} has no 'counterexample' to shrink", task_strings);
+                    task_failures.push(format!(
+                        "task {task_strings:?}: Shrink mode with CexSource::FromTask requires \
+                         the task to have a 'counterexample' field"
+                    ));
+                    continue;
+                };
                 params.insert("counterexample".to_string(), cex);
             }
 
@@ -1405,9 +1403,22 @@ pub(crate) fn run_experiment(
                 cancel_flag.clone(),
             );
 
-            if let Err(e) = &result {
-                tracing::error!("Failed to run experiment: {}", e);
+            if let Err(e) = result {
+                if is_cancelled(&e) {
+                    return Err(e);
+                }
+                tracing::error!("Failed to run task {:?}: {:#}", run_config.task, e);
+                task_failures.push(format!("task {:?}: {e:#}", run_config.task));
             }
+        }
+
+        if !task_failures.is_empty() {
+            anyhow::bail!(
+                "{} of {} task(s) failed:\n    {}",
+                task_failures.len(),
+                test.tasks.len(),
+                task_failures.join("\n    ")
+            );
         }
 
         Ok(())
@@ -1434,6 +1445,14 @@ pub(crate) fn run_experiment(
     result
 }
 
+/// Record the metrics a finished process reported.
+///
+/// Every JSON object on stdout is a result line. On stderr, only objects with
+/// a `status` field count, so structured logging on stderr isn't mistaken
+/// for results. A process that exits non-zero but still reported a result
+/// (some frameworks exit 1 when a property fails) is recorded by that
+/// result alone; an `Aborted` metric is added only when it reported nothing,
+/// so a trial never gets both.
 fn log_process_lines(
     status: Option<std::process::ExitStatus>,
     stdout_lines: &[String],
@@ -1447,47 +1466,57 @@ fn log_process_lines(
     tracing::debug!("stdout: {}", stdout);
     tracing::debug!("stderr: {}", stderr);
 
-    if let Some(status) = status.filter(|status| !status.success()) {
+    let results = stdout_lines
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Object>(line).ok())
+        .chain(
+            stderr_lines
+                .iter()
+                .filter_map(|line| serde_json::from_str::<Object>(line).ok())
+                .filter(|json| json.contains_key("status")),
+        )
+        .collect::<Vec<_>>();
+
+    let failed = status.filter(|status| !status.success());
+    if let Some(status) = failed {
         tracing::error!("Process failed with status: {}", status);
         tracing::error!("stderr: {}", stderr);
-        store.push(Metric {
-            data: {
-                let mut error_context = context.clone();
-                // Drop task-specified docs counterexample; keep runtime data only.
-                error_context.remove("counterexample");
-                error_context.insert(
-                    "status".to_owned(),
-                    Value::String(Status::Aborted.to_string()),
-                );
-                error_context.insert(
-                    "error".to_owned(),
-                    Value::String(format!(
-                        "Process failed with status: {}\nstderr: {}",
-                        status, stderr
-                    )),
-                );
-                error_context
-            },
-            hash: experiment_hash.to_string(),
-        })?;
     }
 
-    // Look for JSON objects in the output
     let mut logs = Vec::new();
-    for line in stdout_lines.iter().chain(stderr_lines.iter()) {
-        if let Ok(json) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line) {
-            tracing::info!("Found JSON object: {:?}", json);
-            let mut merged = context.clone();
-            // Drop task-specified docs counterexample; keep runtime data only.
-            merged.remove("counterexample");
-            // Runtime JSON should win over context defaults when keys overlap.
-            merged.extend(json.clone());
-            store.push(Metric {
-                data: merged.clone(),
-                hash: experiment_hash.to_string(),
-            })?;
-            logs.push(merged);
-        }
+    for json in results {
+        tracing::info!("Found JSON object: {:?}", json);
+        let mut merged = context.clone();
+        // Drop task-specified docs counterexample; keep runtime data only.
+        merged.remove("counterexample");
+        // Runtime JSON should win over context defaults when keys overlap.
+        merged.extend(json);
+        store.push(Metric {
+            data: merged.clone(),
+            hash: experiment_hash.to_string(),
+        })?;
+        logs.push(merged);
+    }
+
+    if let (Some(status), true) = (failed, logs.is_empty()) {
+        let mut error_context = context.clone();
+        error_context.remove("counterexample");
+        error_context.insert(
+            "status".to_owned(),
+            Value::String(Status::Aborted.to_string()),
+        );
+        error_context.insert(
+            "error".to_owned(),
+            Value::String(format!(
+                "Process failed with status: {}\nstderr: {}",
+                status, stderr
+            )),
+        );
+        store.push(Metric {
+            data: error_context.clone(),
+            hash: experiment_hash.to_string(),
+        })?;
+        logs.push(error_context);
     }
 
     Ok(logs)
@@ -1496,6 +1525,91 @@ fn log_process_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutations_must_match_as_sets() {
+        let task = HashMap::new();
+        let matches = |stored: serde_json::Value, wanted: &[&str]| {
+            let wanted: Vec<String> = wanted.iter().map(|s| s.to_string()).collect();
+            metric_matches(
+                &metric_with_mutations(stored),
+                None,
+                None,
+                Some(&wanted),
+                &task,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_some()
+        };
+        // Regression: a stored baseline run (`[]`) matched every mutated
+        // test, and a subset matched a superset, so those were skipped.
+        assert!(!matches(serde_json::json!([]), &["insert_1"]));
+        assert!(!matches(serde_json::json!(["a"]), &["a", "b"]));
+        assert!(!matches(serde_json::json!(["a", "b"]), &["a"]));
+        assert!(matches(serde_json::json!([]), &[]));
+        assert!(matches(serde_json::json!(["b", "a"]), &["a", "b"]));
+    }
+
+    #[test]
+    fn string_params_lose_their_json_quotes() {
+        assert_eq!(param_value_to_string(&serde_json::json!("10")), "10");
+        assert_eq!(param_value_to_string(&serde_json::json!(10)), "10");
+        assert_eq!(param_value_to_string(&serde_json::json!(true)), "true");
+    }
+
+    #[cfg(unix)]
+    fn store_in(dir: &tempfile::TempDir) -> Store {
+        Store::new(dir.path().join("store.jsonl")).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn exit(code: i32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw(code << 8)
+    }
+
+    /// Regression: a process that exits non-zero but prints its result was
+    /// recorded twice for the same trial, once as Aborted.
+    #[cfg(unix)]
+    #[test]
+    fn failing_process_with_a_result_is_recorded_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let out = vec![r#"{"status":"foundbug","tests":3}"#.to_string()];
+        let logs =
+            log_process_lines(Some(exit(1)), &out, &[], &mut store, "h", &Object::new()).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(store.metrics.len(), 1);
+        assert_eq!(store.metrics[0].data["status"], "foundbug");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_process_without_a_result_is_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let err = vec!["boom".to_string()];
+        log_process_lines(Some(exit(2)), &[], &err, &mut store, "h", &Object::new()).unwrap();
+        assert_eq!(store.metrics.len(), 1);
+        assert_eq!(store.metrics[0].data["status"], Status::Aborted.to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_json_counts_only_with_a_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let err = vec![
+            r#"{"level":"info","msg":"starting"}"#.to_string(),
+            r#"{"status":"passed","tests":100}"#.to_string(),
+        ];
+        log_process_lines(Some(exit(0)), &[], &err, &mut store, "h", &Object::new()).unwrap();
+        assert_eq!(store.metrics.len(), 1);
+        assert_eq!(store.metrics[0].data["status"], "passed");
+    }
 
     fn metric_with_mutations(mutations: serde_json::Value) -> Metric {
         let mut data = Object::new();

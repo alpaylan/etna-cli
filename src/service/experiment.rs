@@ -473,7 +473,7 @@ pub fn delete_experiment(mgr: &mut Manager, name: &str, delete_files: bool) -> S
 
 fn get_tests(tests: &[String], experiment: &ExperimentMetadata) -> anyhow::Result<Vec<Test>> {
     if tests.is_empty() {
-        anyhow::bail!("No tests provided. Please specify at least one test to run.");
+        anyhow::bail!("No tests provided. Please specify at least one test to run. Try running `etna experiment list-tests` to see available tests.");
     }
 
     let available_tests = list_tests(&experiment.path)?
@@ -513,17 +513,32 @@ pub fn run_experiment(
     options: RunExperimentOptions,
     cancel_flag: Option<Arc<RwLock<bool>>>,
 ) -> ServiceResult<()> {
+    let experiment = mgr
+        .get_experiment(&options.experiment_name)
+        .ok_or_else(|| anyhow::anyhow!("Experiment not found: {}", options.experiment_name))?;
+    run_experiment_at(mgr, experiment, options, cancel_flag)
+}
+
+/// Run `options.tests` of `experiment`, which may differ from the registered
+/// metadata (the CLI's `--store` points it at another store file). This is
+/// the one implementation behind both `etna experiment run` and the HTTP API.
+///
+/// Every test and task is attempted even if an earlier one fails; failures
+/// are collected and returned as one error at the end, so a broken task
+/// can't make the run look successful.
+pub fn run_experiment_at(
+    mgr: Manager,
+    experiment: ExperimentMetadata,
+    options: RunExperimentOptions,
+    cancel_flag: Option<Arc<RwLock<bool>>>,
+) -> ServiceResult<()> {
     let RunExperimentOptions {
-        experiment_name,
+        experiment_name: _,
         tests,
         short_circuit,
         parallel,
         params,
     } = options;
-
-    let experiment = mgr
-        .get_experiment(&experiment_name)
-        .ok_or_else(|| anyhow::anyhow!("Experiment not found: {}", experiment_name))?;
 
     tracing::trace!("running experiment with name '{:?}'", experiment.name);
 
@@ -532,29 +547,72 @@ pub fn run_experiment(
 
     let cli_params: HashMap<String, String> = params.into_iter().collect();
 
+    // `trials` and `timeout` are top-level run-loop fields rather than
+    // step-template params, so apply them onto the tests directly. This lets
+    // `--params trials=1 --params timeout=5` shorten a run (e.g. a smoke
+    // test) without editing the test file.
+    let trials = cli_params
+        .get("trials")
+        .map(|v| {
+            v.parse::<usize>().with_context(|| {
+                format!("--params trials must be a non-negative integer, got '{v}'")
+            })
+        })
+        .transpose()?;
+    let timeout = cli_params
+        .get("timeout")
+        .map(|v| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .with_context(|| {
+                    format!("--params timeout must be a positive number of seconds, got '{v}'")
+                })
+        })
+        .transpose()?;
+    for test in &mut all_tests {
+        if let Some(trials) = trials {
+            test.trials = trials;
+        }
+        if let Some(timeout) = timeout {
+            test.timeout = timeout;
+        }
+    }
+
     let mut mgr = mgr;
     mgr.set_store_path(experiment.store.clone())?;
     mgr.require_store_mut()?.load_metrics()?;
 
-    git_driver::commit(&experiment.path, "Running experiment")?;
+    let mut flags = String::new();
+    if short_circuit {
+        flags.push_str(" --short-circuit");
+    }
+    if parallel {
+        flags.push_str(" --parallel");
+    }
+    let mut sorted_params: Vec<_> = cli_params.iter().collect();
+    sorted_params.sort();
+    for (k, v) in sorted_params {
+        flags.push_str(&format!(" --params {k}={v}"));
+    }
+    git_driver::commit(
+        &experiment.path,
+        &format!(
+            "Running 'etna experiment run --name \"{}\" --tests \"{}\"{}'",
+            experiment.name,
+            tests.join(", "),
+            flags
+        ),
+    )?;
 
     let mgr = Arc::new(Mutex::new(mgr));
 
-    for test in &mut all_tests {
-        // Check cancellation before each test
-        if let Some(ref flag) = cancel_flag {
-            if *flag.read().unwrap() {
-                bail!("Job cancelled");
-            }
-        }
+    let mut failures = Vec::new();
+    for test in &all_tests {
+        crate::driver::check_cancelled(&cancel_flag)?;
 
         tracing::info!("Running test: {}", test);
-        for p in cli_params.iter() {
-            test.params.as_mut().and_then(|params| {
-                params.insert(p.0.clone(), serde_json::Value::String(p.1.clone()))
-            });
-        }
-        driver_run_experiment(
+        if let Err(e) = driver_run_experiment(
             mgr.clone(),
             test,
             &experiment,
@@ -562,7 +620,28 @@ pub fn run_experiment(
             parallel,
             &cli_params,
             cancel_flag.clone(),
-        )?;
+        ) {
+            if crate::driver::is_cancelled(&e) {
+                return Err(e);
+            }
+            failures.push(format!(
+                "{} ({}, mutations {:?}): {e:#}",
+                test.workload,
+                test.mode.name(),
+                test.mutations
+            ));
+        }
+    }
+
+    git_driver::commit(&experiment.path, "Experiment is completed")?;
+
+    if !failures.is_empty() {
+        bail!(
+            "{} of {} test(s) failed:\n  {}",
+            failures.len(),
+            all_tests.len(),
+            failures.join("\n  ")
+        );
     }
 
     Ok(())

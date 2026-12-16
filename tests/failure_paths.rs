@@ -325,3 +325,103 @@ fn register_stores_an_absolute_path_and_validates_the_name() {
     let err = exp_svc::register_experiment(&mut mgr, Some("".into()), Some("rel".into()));
     assert!(err.is_err(), "accepted an empty experiment name");
 }
+
+/// Regression: an error inside a task (here, a shrink task without the
+/// counterexample it needs) was only logged, or ended the test, and the run still
+/// returned Ok, so CLI and API callers saw a successful experiment. Later
+/// tasks must still run.
+#[test]
+#[serial]
+fn failing_task_fails_the_run_but_later_tasks_still_run() {
+    let (fx, exp) = fresh("exp_taskfail");
+    {
+        let mgr = Manager::load().expect("Manager::load");
+        let meta = mgr.get_experiment(&exp_name(&exp)).unwrap();
+        let t1 = fx.plant_workload_repo("T1");
+        wl_svc::add_workload(&mgr, &meta, t1.to_str().unwrap(), None).expect("add_workload");
+    }
+    let test = r#"[
+      {
+        "workload": "T1",
+        "trials": 1,
+        "timeout": 10.0,
+        "mutations": [],
+        "mode": { "Shrink": { "counterexample": "from_task" } },
+        "tasks": [
+          { "property": "noop" },
+          { "property": "noop", "counterexample": "(1 2)" }
+        ]
+      }
+    ]"#;
+    std::fs::write(exp.join("tests").join("half.json"), test).unwrap();
+
+    let mgr = Manager::load().expect("Manager::load");
+    let err = exp_svc::run_experiment(
+        mgr,
+        RunExperimentOptions {
+            experiment_name: exp_name(&exp),
+            tests: vec!["half".into()],
+            short_circuit: false,
+            parallel: false,
+            params: vec![],
+        },
+        None,
+    )
+    .err()
+    .expect("a failing task must fail the run");
+    assert!(
+        format!("{err:#}").contains("1 of 2 task(s) failed"),
+        "{err:#}"
+    );
+
+    let store = std::fs::read_to_string(exp.join("store.jsonl")).unwrap();
+    assert!(
+        store.contains("\"shrink\""),
+        "the task after the failing one did not run: {store}"
+    );
+}
+
+/// Regression: only the CLI applied `--params trials=N` / `timeout=N` to the
+/// run loop; the service path (used by etna-server) ignored them.
+#[test]
+#[serial]
+fn service_run_applies_trials_and_timeout_params() {
+    let (fx, exp) = fresh("exp_params");
+    {
+        let mgr = Manager::load().expect("Manager::load");
+        let meta = mgr.get_experiment(&exp_name(&exp)).unwrap();
+        let t1 = fx.plant_workload_repo("T1");
+        wl_svc::add_workload(&mgr, &meta, t1.to_str().unwrap(), None).expect("add_workload");
+        exp_svc::create_test(&mgr, &meta, "t", "T1", 1, 10.0, Mode::Solve, vec![])
+            .expect("create_test");
+    }
+
+    let mgr = Manager::load().expect("Manager::load");
+    exp_svc::run_experiment(
+        mgr,
+        RunExperimentOptions {
+            experiment_name: exp_name(&exp),
+            tests: vec!["t".into()],
+            short_circuit: false,
+            parallel: false,
+            params: vec![
+                ("trials".into(), "3".into()),
+                ("timeout".into(), "7".into()),
+            ],
+        },
+        None,
+    )
+    .expect("run_experiment");
+
+    let store = std::fs::read_to_string(exp.join("store.jsonl")).unwrap();
+    let metrics: Vec<serde_json::Value> = store
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(metrics.len(), 3, "{store}");
+    assert!(
+        metrics.iter().all(|m| m["data"]["timeout"] == 7.0),
+        "{store}"
+    );
+}
