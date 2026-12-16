@@ -34,9 +34,10 @@ fn confine_to_registered(state: &AppState, path: &std::path::Path) -> Result<Pat
     let canonical = std::fs::canonicalize(path)
         .map_err(|_| ServerError::not_found(format!("Path not found: {}", path.display())))?;
     let manager = state.manager.read().unwrap();
-    let inside_registered = manager.experiments.values().any(|meta| {
-        std::fs::canonicalize(&meta.path).is_ok_and(|exp| canonical.starts_with(&exp))
-    });
+    let inside_registered = manager
+        .experiments
+        .values()
+        .any(|meta| std::fs::canonicalize(&meta.path).is_ok_and(|exp| canonical.starts_with(&exp)));
     if inside_registered {
         Ok(canonical)
     } else {
