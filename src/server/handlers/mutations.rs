@@ -30,30 +30,14 @@ pub struct FileMutationsQuery {
 /// marauders, which reads or rewrites files there — without this check any
 /// HTTP client could enumerate or mutate arbitrary paths the server user can
 /// touch.
-fn confine_to_registered(state: &AppState, path: &std::path::Path) -> Result<PathBuf, ServerError> {
+///
+/// Returns the canonical path and the innermost experiment containing it.
+fn confine_to_registered(
+    state: &AppState,
+    path: &std::path::Path,
+) -> Result<(PathBuf, crate::experiment::ExperimentMetadata), ServerError> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|_| ServerError::not_found(format!("Path not found: {}", path.display())))?;
-    Ok(confine_with_experiment(state, path, canonical)?.0)
-}
-
-/// Take the run lock of the experiment containing `path` for a mutation edit.
-fn lock_for_edit(
-    state: &AppState,
-    path: &std::path::Path,
-) -> Result<crate::fs_util::FileLock, ServerError> {
-    let (_, experiment) = confine_with_experiment(state, path, path.to_path_buf())?;
-    let manager = state.manager();
-    crate::service::experiment::lock_experiment_run(&manager, &experiment)
-        .map_err(|e| ServerError::conflict(e.to_string()))
-}
-
-/// Like [`confine_to_registered`], also returning the experiment that
-/// contains the path.
-fn confine_with_experiment(
-    state: &AppState,
-    path: &std::path::Path,
-    canonical: PathBuf,
-) -> Result<(PathBuf, crate::experiment::ExperimentMetadata), ServerError> {
     let manager = state.manager();
     let containing = manager
         .experiments
@@ -63,14 +47,23 @@ fn confine_with_experiment(
         })
         .max_by_key(|meta| meta.path.components().count())
         .cloned();
-    if let Some(meta) = containing {
-        Ok((canonical, meta))
-    } else {
-        Err(ServerError::bad_request(format!(
+    match containing {
+        Some(meta) => Ok((canonical, meta)),
+        None => Err(ServerError::bad_request(format!(
             "Path is not inside a registered experiment: {}",
             path.display()
-        )))
+        ))),
     }
+}
+
+/// Take `experiment`'s run lock for a mutation edit: changing variants under
+/// a running experiment would corrupt its run.
+fn lock_for_edit(
+    state: &AppState,
+    experiment: &crate::experiment::ExperimentMetadata,
+) -> Result<crate::fs_util::FileLock, ServerError> {
+    crate::service::experiment::lock_experiment_run(&state.manager(), experiment)
+        .map_err(|e| ServerError::conflict(e.to_string()))
 }
 
 /// List all mutations in a directory
@@ -78,7 +71,7 @@ pub async fn list_mutations(
     State(state): State<AppState>,
     Query(query): Query<ListMutationsQuery>,
 ) -> Result<Json<Vec<FileMutationsInfo>>, ServerError> {
-    let path = confine_to_registered(&state, &PathBuf::from(&query.path))?;
+    let (path, _) = confine_to_registered(&state, &PathBuf::from(&query.path))?;
     let mutations = mutation_service::list_mutations(&path)?;
     Ok(Json(mutations))
 }
@@ -88,7 +81,7 @@ pub async fn get_file_mutations(
     State(state): State<AppState>,
     Query(query): Query<FileMutationsQuery>,
 ) -> Result<Json<FileMutationsInfo>, ServerError> {
-    let path = confine_to_registered(&state, &PathBuf::from(&query.path))?;
+    let (path, _) = confine_to_registered(&state, &PathBuf::from(&query.path))?;
     let mutations = mutation_service::get_file_mutations(&path)?;
     Ok(Json(mutations))
 }
@@ -98,9 +91,8 @@ pub async fn set_mutation(
     State(state): State<AppState>,
     Json(request): Json<SetMutationRequest>,
 ) -> Result<Json<MutationOperationResponse>, ServerError> {
-    let path = confine_to_registered(&state, &request.path)?;
-    // Changing variants under a running experiment would corrupt its run.
-    let _lock = lock_for_edit(&state, &path)?;
+    let (path, experiment) = confine_to_registered(&state, &request.path)?;
+    let _lock = lock_for_edit(&state, &experiment)?;
 
     mutation_service::set_mutation(&path, &request.variant, request.glob.as_deref())?;
 
@@ -147,8 +139,8 @@ pub async fn reset_mutations(
     State(state): State<AppState>,
     Json(request): Json<ResetMutationsRequest>,
 ) -> Result<Json<MutationOperationResponse>, ServerError> {
-    let path = confine_to_registered(&state, &request.path)?;
-    let _lock = lock_for_edit(&state, &path)?;
+    let (path, experiment) = confine_to_registered(&state, &request.path)?;
+    let _lock = lock_for_edit(&state, &experiment)?;
 
     mutation_service::reset_mutations(&path)?;
 
