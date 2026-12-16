@@ -282,8 +282,7 @@ fn overwrite_only_replaces_experiments_and_keeps_them_in_trash() {
     std::fs::create_dir_all(root.join("data")).unwrap();
     std::fs::write(root.join("data/precious.txt"), "x").unwrap();
     let err = exp_svc::create_experiment(&mut mgr, opts(true))
-        .err()
-        .expect("overwrite of a non-experiment directory should fail");
+        .expect_err("overwrite of a non-experiment directory should fail");
     assert!(
         format!("{err:#}").contains("not an etna experiment"),
         "{err:#}"
