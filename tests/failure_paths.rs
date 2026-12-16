@@ -241,3 +241,87 @@ fn cross_hanging_sampler_times_out() {
 fn cross_hanging_consumer_aborts_with_timeout_error() {
     run_cross_with_hang("exp_hangc", "hang_test", "timed out");
 }
+
+/// Regression: `experiment new .. --overwrite` resolved to the parent of the
+/// root path and `remove_dir_all`'d it. Names must be one path component.
+#[test]
+#[serial]
+fn experiment_names_that_escape_the_root_are_rejected() {
+    let fx = TestEtna::new();
+    let mut mgr = Manager::load().expect("Manager::load");
+    let root = fx.scratch().join("root");
+    std::fs::create_dir_all(root.join("keep")).unwrap();
+    std::fs::write(fx.scratch().join("sibling.txt"), "x").unwrap();
+
+    for bad in ["..", ".", "", "a/../../b", "../escaped"] {
+        let res = exp_svc::create_experiment(
+            &mut mgr,
+            CreateExperimentOptions {
+                name: bad.into(),
+                path: Some(root.clone()),
+                overwrite: true,
+            },
+        );
+        assert!(res.is_err(), "accepted experiment name {bad:?}");
+    }
+    assert!(root.join("keep").is_dir());
+    assert!(fx.scratch().join("sibling.txt").is_file());
+    assert!(!fx.scratch().join("escaped").exists());
+}
+
+/// `--overwrite` must not wipe a directory that isn't an experiment, and
+/// must move a replaced experiment to the trash instead of deleting it.
+#[test]
+#[serial]
+fn overwrite_only_replaces_experiments_and_keeps_them_in_trash() {
+    let fx = TestEtna::new();
+    let mut mgr = Manager::load().expect("Manager::load");
+    let root = fx.scratch().to_path_buf();
+    let opts = |overwrite| CreateExperimentOptions {
+        name: "data".into(),
+        path: Some(root.clone()),
+        overwrite,
+    };
+
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(root.join("data/precious.txt"), "x").unwrap();
+    let err = exp_svc::create_experiment(&mut mgr, opts(true))
+        .err()
+        .expect("overwrite of a non-experiment directory should fail");
+    assert!(
+        format!("{err:#}").contains("not an etna experiment"),
+        "{err:#}"
+    );
+    assert!(root.join("data/precious.txt").is_file());
+
+    std::fs::remove_dir_all(root.join("data")).unwrap();
+    exp_svc::create_experiment(&mut mgr, opts(false)).expect("create");
+    std::fs::write(root.join("data/marker.txt"), "old").unwrap();
+    exp_svc::create_experiment(&mut mgr, opts(true)).expect("overwrite experiment");
+    assert!(!root.join("data/marker.txt").exists());
+
+    let trashed = std::fs::read_dir(fx.etna_home().join("trash"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .any(|p| p.join("marker.txt").is_file());
+    assert!(trashed, "replaced experiment was not kept in the trash");
+}
+
+/// Regression: `register` stored the path as given, so `.` or a relative
+/// path resolved against whatever directory a later command ran from.
+#[test]
+#[serial]
+fn register_stores_an_absolute_path_and_validates_the_name() {
+    let fx = TestEtna::new();
+    let mut mgr = Manager::load().expect("Manager::load");
+    let dir = fx.scratch().join("rel");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_current_dir(fx.scratch()).unwrap();
+
+    let info = exp_svc::register_experiment(&mut mgr, None, Some("rel".into())).expect("register");
+    assert!(info.path.is_absolute(), "stored {:?}", info.path);
+    assert_eq!(info.name, "rel");
+
+    let err = exp_svc::register_experiment(&mut mgr, Some("".into()), Some("rel".into()));
+    assert!(err.is_err(), "accepted an empty experiment name");
+}
