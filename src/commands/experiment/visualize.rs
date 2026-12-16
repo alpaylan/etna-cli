@@ -298,16 +298,18 @@ fn get_agg_metrics(
 
     tracing::trace!("metrics: {:#?}", &metrics[..]);
 
+    require_fields(
+        metrics.iter().map(|m| &m.data),
+        aggby,
+        "pass a different --aggby",
+    )?;
+
     let aggs = aggby
         .iter()
         .map(|g| {
             metrics
                 .iter()
-                .map(|m| {
-                    m.data
-                        .get(g)
-                        .unwrap_or_else(|| panic!("Aggby field '{g}' not found"))
-                })
+                .filter_map(|m| m.data.get(g))
                 .unique()
                 .collect::<Vec<_>>()
         })
@@ -522,15 +524,13 @@ fn draw_bucket_chart(
     mut buckets: Vec<f64>,
     hatched_indices: Vec<usize>,
 ) -> anyhow::Result<()> {
+    require_fields(agg_metrics.iter(), &groupby, "add it to --aggby")?;
     let mut groups = groupby
         .iter()
         .map(|g| {
             agg_metrics
                 .iter()
-                .map(|m| {
-                    m.get(g)
-                        .unwrap_or_else(|| panic!("Groupby field '{g}' not found"))
-                })
+                .filter_map(|m| m.get(g))
                 .unique()
                 .collect::<Vec<_>>()
         })
@@ -999,15 +999,13 @@ pub fn draw_bar_chart(
 ) -> anyhow::Result<()> {
     tracing::trace!("Drawing bar chart for experiment '{:?}'", experiment.name);
 
+    require_fields(agg_metrics.iter(), &groupby, "add it to --aggby")?;
     let mut groups = groupby
         .iter()
         .map(|g| {
             agg_metrics
                 .iter()
-                .map(|m| {
-                    m.get(g)
-                        .unwrap_or_else(|| panic!("Groupby field '{g}' not found"))
-                })
+                .filter_map(|m| m.get(g))
                 .unique()
                 .collect::<Vec<_>>()
         })
@@ -1344,6 +1342,24 @@ pub fn draw_bucket_chart_from_json(input_path: &Path, output_path: &Path) -> any
         .save(output_path)
         .with_context(|| format!("Failed to save image to {}", output_path.display()))?;
 
+    Ok(())
+}
+
+/// Every row must have every grouping field; a missing one used to panic
+/// mid-chart. `hint` says how to fix the command line.
+fn require_fields<'a>(
+    mut rows: impl Iterator<Item = &'a Map<String, Value>>,
+    fields: &[String],
+    hint: &str,
+) -> anyhow::Result<()> {
+    if let Some((row, f)) = rows.find_map(|row| {
+        fields
+            .iter()
+            .find(|f| !row.contains_key(*f))
+            .map(|f| (row, f))
+    }) {
+        anyhow::bail!("A row has no '{f}' field ({hint}): {row:?}");
+    }
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use crate::error_context::Context;
 
 /// Etna Configuration
 /// It contains the configuration for etna-cli
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EtnaConfig {
     pub etna_dir: PathBuf,
     pub configured: bool,

@@ -40,7 +40,7 @@ pub async fn integrity_check(
     State(state): State<AppState>,
     Json(request): Json<IntegrityCheckRequest>,
 ) -> Result<Json<IntegrityCheckResult>, ServerError> {
-    let mut manager = state.manager.write().unwrap();
+    let mut manager = state.manager_mut();
 
     let options = IntegrityCheckOptions {
         restore: request.restore,

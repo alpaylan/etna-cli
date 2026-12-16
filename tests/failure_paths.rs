@@ -425,3 +425,65 @@ fn service_run_applies_trials_and_timeout_params() {
         "{store}"
     );
 }
+
+/// Regression: two runs of one experiment (two server jobs, or the CLI and
+/// the server) applied marauders mutations to the same sources at once.
+#[test]
+#[serial]
+fn a_second_concurrent_run_of_an_experiment_is_refused() {
+    let (fx, exp) = fresh("exp_lock");
+    {
+        let mgr = Manager::load().expect("Manager::load");
+        let meta = mgr.get_experiment(&exp_name(&exp)).unwrap();
+        let t1 = fx.plant_workload_repo("T1");
+        wl_svc::add_workload(&mgr, &meta, t1.to_str().unwrap(), None).expect("add_workload");
+        exp_svc::create_test(&mgr, &meta, "t", "T1", 1, 10.0, Mode::Solve, vec![])
+            .expect("create_test");
+    }
+    let mgr = Manager::load().expect("Manager::load");
+    let meta = mgr.get_experiment(&exp_name(&exp)).unwrap();
+    let held = exp_svc::lock_experiment_run(&mgr, &meta).expect("first lock");
+
+    let run = || {
+        exp_svc::run_experiment(
+            Manager::load().expect("Manager::load"),
+            RunExperimentOptions {
+                experiment_name: exp_name(&exp),
+                tests: vec!["t".into()],
+                short_circuit: false,
+                parallel: false,
+                params: vec![],
+            },
+            None,
+        )
+    };
+    let err = run().err().expect("a concurrent run must be refused");
+    assert!(format!("{err:#}").contains("already being run"), "{err:#}");
+
+    drop(held);
+    run().expect("runs once the lock is free");
+}
+
+/// Regression: a long-lived Manager (the server's) saved its stale copy of
+/// experiments.json over experiments registered by another process.
+#[test]
+#[serial]
+fn registry_updates_from_two_managers_are_both_kept() {
+    let fx = TestEtna::new();
+    let mut a = Manager::load().expect("Manager::load");
+    let mut b = Manager::load().expect("Manager::load");
+    for (mgr, name) in [(&mut a, "from_a"), (&mut b, "from_b")] {
+        exp_svc::create_experiment(
+            mgr,
+            CreateExperimentOptions {
+                name: name.into(),
+                path: Some(fx.scratch().to_path_buf()),
+                overwrite: false,
+            },
+        )
+        .expect("create_experiment");
+    }
+    let reloaded = Manager::load().expect("Manager::load");
+    assert!(reloaded.get_experiment("from_a").is_some());
+    assert!(reloaded.get_experiment("from_b").is_some());
+}

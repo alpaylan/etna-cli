@@ -253,7 +253,9 @@ pub(crate) fn run() -> anyhow::Result<()> {
             ConfigCommand::Show => commands::config::show::invoke(),
         },
         Command::Setup { .. } => unreachable!("Setup command is handled earlier"),
-        Command::Analyze(_analyze_command) => todo!(),
+        Command::Analyze(_analyze_command) => anyhow::bail!(
+            "`etna analyze` is not implemented yet; use `etna experiment visualize` or `etna experiment report`"
+        ),
         Command::Mutation(mutation_command) => match mutation_command {
             MutationCommand::List { path } => commands::mutation::list::invoke(path),
             MutationCommand::Set { variant, path, glob } => {

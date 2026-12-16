@@ -27,6 +27,15 @@ pub struct RemoveParams {
     pub filter: String,
 }
 
+/// These endpoints are routed but not built yet. They used to `todo!()`,
+/// which panicked the handler; answer 501 instead.
+fn not_implemented() -> ServerError {
+    ServerError::new(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "This store endpoint is not implemented yet",
+    )
+}
+
 fn _load_experiment_store(
     manager: &crate::manager::Manager,
     experiment_name: &str,
@@ -44,7 +53,7 @@ pub async fn write_metric(
     Query(_params): Query<ExperimentParams>,
     Json(_request): Json<WriteMetricRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    todo!()
+    Err(not_implemented())
 }
 
 /// Query metrics from the store
@@ -52,7 +61,7 @@ pub async fn query_metrics(
     State(_state): State<AppState>,
     Query(_params): Query<QueryParams>,
 ) -> Result<Json<QueryResult>, ServerError> {
-    todo!()
+    Err(not_implemented())
 }
 
 /// Remove metrics from the store
@@ -60,5 +69,5 @@ pub async fn remove_metrics(
     State(_state): State<AppState>,
     Query(_params): Query<RemoveParams>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    todo!()
+    Err(not_implemented())
 }
