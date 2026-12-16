@@ -174,25 +174,131 @@ fn is_local_git_url(url: &str) -> bool {
     url.starts_with("file://") || Path::new(url).is_absolute()
 }
 
-/// Shell out to `git clone [--branch <ref>] <url> <dest>`. Refuses when
-/// `ETNA_OFFLINE` is set and the URL is not a local path.
-pub(crate) fn git_clone(url: &str, reference: Option<&str>, dest: &Path) -> anyhow::Result<()> {
+/// Run `git <args>` and fail with `what` if it can't start or exits non-zero.
+fn run_git(args: &[&std::ffi::OsStr], what: &str) -> anyhow::Result<()> {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .status()
+        .with_context(|| format!("Failed to invoke '{what}'"))?;
+    if !status.success() {
+        anyhow::bail!("{what} failed with status {status}");
+    }
+    Ok(())
+}
+
+/// Whether `reference` names a branch or tag on `url`. `git clone --branch`
+/// and `git submodule add --branch` accept only those; anything else (a
+/// commit SHA, `HEAD~1`) must be cloned first and checked out after.
+fn is_named_ref(url: &str, reference: &str) -> bool {
+    let name = reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/tags/"))
+        .unwrap_or(reference);
+    std::process::Command::new("git")
+        .args(["ls-remote", "--exit-code", "--heads", "--tags", url, name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Check out `reference` (typically a commit SHA) as a detached HEAD in the
+/// clone at `dir`, fetching it from `origin` first when the clone doesn't
+/// have it (a commit that no branch reaches, for example).
+fn checkout_detached(dir: &Path, reference: &str) -> anyhow::Result<()> {
+    let checkout = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["checkout", "--quiet", "--detach", reference])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .with_context(|| format!("Failed to invoke 'git checkout {reference}'"))?;
+    if checkout.success() {
+        return Ok(());
+    }
+    let d = dir.as_os_str();
+    run_git(
+        &[
+            "-C".as_ref(),
+            d,
+            "fetch".as_ref(),
+            "--quiet".as_ref(),
+            "origin".as_ref(),
+            reference.as_ref(),
+        ],
+        &format!("git -C {} fetch origin {reference}", dir.display()),
+    )
+    .with_context(|| format!("'{reference}' is not a branch, tag, or reachable commit"))?;
+    run_git(
+        &[
+            "-C".as_ref(),
+            d,
+            "checkout".as_ref(),
+            "--quiet".as_ref(),
+            "--detach".as_ref(),
+            "FETCH_HEAD".as_ref(),
+        ],
+        &format!("git -C {} checkout FETCH_HEAD", dir.display()),
+    )
+}
+
+fn clone_impl(
+    url: &str,
+    reference: Option<&str>,
+    dest: &Path,
+    recursive: bool,
+) -> anyhow::Result<()> {
     if std::env::var_os("ETNA_OFFLINE").is_some() && !is_local_git_url(url) {
         anyhow::bail!("Cannot clone '{}' while ETNA_OFFLINE is set", url);
     }
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("clone");
-    if let Some(r) = reference {
-        cmd.arg("--branch").arg(r);
+    let named = reference.filter(|r| is_named_ref(url, r));
+    let mut args: Vec<&std::ffi::OsStr> = vec!["clone".as_ref()];
+    if recursive {
+        args.push("--recurse-submodules".as_ref());
     }
-    cmd.arg(url).arg(dest);
-    let status = cmd
-        .status()
-        .with_context(|| format!("Failed to invoke 'git clone {}'", url))?;
-    if !status.success() {
-        anyhow::bail!("git clone {} failed with status {}", url, status);
+    if let Some(r) = named {
+        args.push("--branch".as_ref());
+        args.push(r.as_ref());
+    }
+    args.push(url.as_ref());
+    args.push(dest.as_os_str());
+    let what = if recursive {
+        format!("git clone --recurse-submodules {url}")
+    } else {
+        format!("git clone {url}")
+    };
+    run_git(&args, &what)?;
+
+    if let (Some(r), None) = (reference, named) {
+        checkout_detached(dest, r)?;
+        if recursive {
+            let d = dest.as_os_str();
+            run_git(
+                &[
+                    "-C".as_ref(),
+                    d,
+                    "submodule".as_ref(),
+                    "update".as_ref(),
+                    "--init".as_ref(),
+                    "--recursive".as_ref(),
+                ],
+                &format!(
+                    "git -C {} submodule update --init --recursive",
+                    dest.display()
+                ),
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Shell out to `git clone <url> <dest>` and check out `reference` if given:
+/// a branch or tag via `--branch`, anything else (such as a commit SHA)
+/// after cloning. Refuses when `ETNA_OFFLINE` is set and the URL is not a
+/// local path.
+pub(crate) fn git_clone(url: &str, reference: Option<&str>, dest: &Path) -> anyhow::Result<()> {
+    clone_impl(url, reference, dest, false)
 }
 
 /// Like `git_clone` but passes `--recurse-submodules` so submodule'd workloads
@@ -202,29 +308,11 @@ pub(crate) fn git_clone_recursive(
     reference: Option<&str>,
     dest: &Path,
 ) -> anyhow::Result<()> {
-    if std::env::var_os("ETNA_OFFLINE").is_some() && !is_local_git_url(url) {
-        anyhow::bail!("Cannot clone '{}' while ETNA_OFFLINE is set", url);
-    }
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("clone").arg("--recurse-submodules");
-    if let Some(r) = reference {
-        cmd.arg("--branch").arg(r);
-    }
-    cmd.arg(url).arg(dest);
-    let status = cmd
-        .status()
-        .with_context(|| format!("Failed to invoke 'git clone --recurse-submodules {}'", url))?;
-    if !status.success() {
-        anyhow::bail!(
-            "git clone --recurse-submodules {} failed with status {}",
-            url,
-            status
-        );
-    }
-    Ok(())
+    clone_impl(url, reference, dest, true)
 }
 
-/// Run `git -C <repo> submodule add [--branch <ref>] <url> <path_in_repo>`,
+/// Run `git -C <repo> submodule add [--branch <ref>] <url> <path_in_repo>`
+/// (a commit `reference` is checked out after adding instead),
 /// then initialise any nested submodules inside the freshly added repo so a
 /// workload that itself depends on submodules (e.g. a shared support lib)
 /// arrives with its full source tree populated. The caller is responsible for
@@ -239,9 +327,10 @@ pub(crate) fn git_submodule_add(
     if std::env::var_os("ETNA_OFFLINE").is_some() && !is_local_git_url(url) {
         anyhow::bail!("Cannot add submodule '{}' while ETNA_OFFLINE is set", url);
     }
+    let named = reference.filter(|r| is_named_ref(url, r));
     let mut cmd = std::process::Command::new("git");
     cmd.arg("-C").arg(repo).arg("submodule").arg("add");
-    if let Some(r) = reference {
+    if let Some(r) = named {
         cmd.arg("--branch").arg(r);
     }
     cmd.arg(url).arg(path_in_repo);
@@ -261,9 +350,25 @@ pub(crate) fn git_submodule_add(
         );
     }
 
+    let added_path = repo.join(path_in_repo);
+
+    // A commit (not a branch or tag) can't go through `--branch`: check it
+    // out in the new submodule and stage the gitlink at that commit.
+    if let (Some(r), None) = (reference, named) {
+        checkout_detached(&added_path, r)?;
+        run_git(
+            &[
+                "-C".as_ref(),
+                repo.as_os_str(),
+                "add".as_ref(),
+                path_in_repo.as_os_str(),
+            ],
+            &format!("git -C {} add {}", repo.display(), path_in_repo.display()),
+        )?;
+    }
+
     // `git submodule add` does not recurse, so nested submodules end up as
     // empty gitlinks. Fix that up in a second pass scoped to the new path.
-    let added_path = repo.join(path_in_repo);
     let nested_status = std::process::Command::new("git")
         .arg("-C")
         .arg(&added_path)
@@ -339,4 +444,101 @@ pub(crate) fn git_submodule_remove(repo: &Path, path_in_repo: &Path) -> anyhow::
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+            ])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repo with two commits on `main` and a tag on the first.
+    fn upstream() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("f"), "1").unwrap();
+        git(dir.path(), &["add", "f"]);
+        git(dir.path(), &["commit", "-q", "-m", "one"]);
+        let first = git(dir.path(), &["rev-parse", "HEAD"]);
+        git(dir.path(), &["tag", "v1"]);
+        std::fs::write(dir.path().join("f"), "2").unwrap();
+        git(dir.path(), &["commit", "-q", "-am", "two"]);
+        let second = git(dir.path(), &["rev-parse", "HEAD"]);
+        (dir, first, second)
+    }
+
+    /// Regression for #28: `--ref <sha>` went to `git clone --branch`, which
+    /// only takes branch and tag names.
+    #[test]
+    fn clone_accepts_a_commit_sha_branch_or_tag() {
+        let (up, first, second) = upstream();
+        let url = up.path().to_str().unwrap();
+        let out = tempfile::tempdir().unwrap();
+
+        for (i, (reference, want)) in [
+            (Some(first.as_str()), &first),
+            (Some(&first[..10]), &first),
+            (Some("main"), &second),
+            (Some("v1"), &first),
+            (None, &second),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dest = out.path().join(i.to_string());
+            git_clone(url, reference, &dest).unwrap();
+            assert_eq!(
+                &git(&dest, &["rev-parse", "HEAD"]),
+                want,
+                "ref {reference:?}"
+            );
+        }
+
+        assert!(git_clone(url, Some("no-such-ref"), &out.path().join("bad")).is_err());
+    }
+
+    #[test]
+    fn submodule_add_pins_a_commit_sha() {
+        let (up, first, _) = upstream();
+        let outer = tempfile::tempdir().unwrap();
+        git(outer.path(), &["init", "-q"]);
+        // The submodule clone runs in a child git; allow file:// for it.
+        std::env::set_var("GIT_CONFIG_COUNT", "1");
+        std::env::set_var("GIT_CONFIG_KEY_0", "protocol.file.allow");
+        std::env::set_var("GIT_CONFIG_VALUE_0", "always");
+        git_submodule_add(
+            outer.path(),
+            up.path().to_str().unwrap(),
+            Some(&first),
+            Path::new("workloads/w"),
+        )
+        .unwrap();
+        let staged = git(outer.path(), &["ls-files", "-s", "workloads/w"]);
+        assert!(staged.contains(&first), "gitlink not pinned: {staged}");
+    }
 }

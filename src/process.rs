@@ -1,7 +1,7 @@
 use std::{
-    io::{BufRead, BufReader, Read as _},
+    io::{BufReader, Read as _},
     process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -17,14 +17,34 @@ pub struct CommandOutput {
     pub stdout: Vec<String>,
     pub stderr: Vec<String>,
     pub timed_out: bool,
+    /// The run was stopped because `cancel` was set, not because it timed out.
+    pub cancelled: bool,
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-const TERMINATION_GRACE: Duration = Duration::from_secs(1);
+/// How long a process group gets between SIGTERM and SIGKILL. A runner that
+/// handles SIGTERM can print its final result line in this window, and the
+/// driver still records it (see `driver::run_subprocess`).
+pub const TERMINATION_GRACE: Duration = Duration::from_secs(1);
+/// After killing a tree, how long to let the output readers drain what the
+/// processes wrote before they died. A detached grandchild can hold the pipe
+/// open forever, so this is bounded.
+const DRAIN_WAIT: Duration = Duration::from_millis(250);
 
 pub fn run_command_tree_with_timeout(
+    command: Command,
+    timeout: Duration,
+) -> std::io::Result<CommandOutput> {
+    run_command_tree(command, timeout, None)
+}
+
+/// Run `command` in its own process group, capturing its output, and kill the
+/// whole group (SIGTERM, then SIGKILL after [`TERMINATION_GRACE`]) when
+/// `timeout` passes or `cancel` is set.
+pub fn run_command_tree(
     mut command: Command,
     timeout: Duration,
+    cancel: Option<&RwLock<bool>>,
 ) -> std::io::Result<CommandOutput> {
     #[cfg(unix)]
     {
@@ -41,29 +61,24 @@ pub fn run_command_tree_with_timeout(
     let stderr = child.stderr.take().unwrap();
     let output = stream_output_bytes(stdout, stderr);
 
+    let is_cancelled = || cancel.is_some_and(|c| c.read().map(|f| *f).unwrap_or(false));
+
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if start.elapsed() > timeout {
+        let cancelled = is_cancelled();
+        if cancelled || start.elapsed() > timeout {
             terminate_process_tree(&mut child, child_id);
+            output.wait_for_eof(DRAIN_WAIT);
             let (stdout, stderr) = output.snapshot();
-            let stdout = String::from_utf8_lossy(&stdout)
-                .into_owned()
-                .lines()
-                .map(|s| s.to_owned())
-                .collect();
-            let stderr = String::from_utf8_lossy(&stderr)
-                .into_owned()
-                .lines()
-                .map(|s| s.to_owned())
-                .collect();
             return Ok(CommandOutput {
                 status: None,
-                stdout,
-                stderr,
-                timed_out: true,
+                stdout: to_lines(&stdout),
+                stderr: to_lines(&stderr),
+                timed_out: !cancelled,
+                cancelled,
             });
         }
         thread::sleep(POLL_INTERVAL);
@@ -72,84 +87,18 @@ pub fn run_command_tree_with_timeout(
     let (stdout, stderr) = output.join();
     Ok(CommandOutput {
         status: Some(status),
-        stdout: String::from_utf8_lossy(&stdout)
-            .into_owned()
-            .lines()
-            .map(|s| s.to_owned())
-            .collect(),
-        stderr: String::from_utf8_lossy(&stderr)
-            .into_owned()
-            .lines()
-            .map(|s| s.to_owned())
-            .collect(),
+        stdout: to_lines(&stdout),
+        stderr: to_lines(&stderr),
         timed_out: false,
+        cancelled: false,
     })
 }
 
-pub fn run_command_with_timeout(
-    mut command: Command,
-    timeout: Duration,
-) -> std::io::Result<CommandOutput> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let (out_lines, err_lines) = stream_outputs(stdout, stderr);
-
-    let start = Instant::now();
-    let status = loop {
-        if start.elapsed() > timeout {
-            child.kill().ok();
-            break None;
-        }
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        thread::sleep(POLL_INTERVAL);
-    };
-
-    let stdout = out_lines.join().unwrap_or_default();
-    let stderr = err_lines.join().unwrap_or_default();
-
-    Ok(CommandOutput {
-        status,
-        stdout,
-        stderr,
-        timed_out: status.is_none(),
-    })
-}
-
-fn stream_outputs(
-    stdout: ChildStdout,
-    stderr: ChildStderr,
-) -> (JoinHandle<Vec<String>>, JoinHandle<Vec<String>>) {
-    let out_handle = thread::spawn(move || {
-        let reader = std::io::BufReader::new(stdout);
-        let mut lines = Vec::new();
-        for line in std::io::BufRead::lines(reader) {
-            let line = line.unwrap_or_default();
-            println!("[stdout] {}", line);
-            lines.push(line);
-        }
-        lines
-    });
-
-    let err_handle = thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        let mut lines = Vec::new();
-        for line in reader.lines() {
-            let line = line.unwrap_or_default();
-            eprintln!("[stderr] {}", line);
-            lines.push(line);
-        }
-        lines
-    });
-
-    (out_handle, err_handle)
+fn to_lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|s| s.to_owned())
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +132,16 @@ impl StreamedOutput {
         let stdout = stdout.lock().unwrap().clone();
         let stderr = stderr.lock().unwrap().clone();
         (stdout, stderr)
+    }
+
+    /// Wait up to `limit` for both readers to reach end of file.
+    fn wait_for_eof(&self, limit: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < limit
+            && !(self.out_handle.is_finished() && self.err_handle.is_finished())
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
@@ -273,6 +232,12 @@ fn terminate_process_tree(child: &mut Child, child_id: u32) {
                     Err(_) => child_exited = true,
                 }
             }
+            // Once the child is reaped and nothing is left in its group,
+            // there is nobody left to wait for. (Waiting out the full grace
+            // period added a second to every timed-out trial.)
+            if child_exited && !process_group_alive(child_id) {
+                return;
+            }
             thread::sleep(POLL_INTERVAL);
         }
 
@@ -291,6 +256,12 @@ fn terminate_process_tree(child: &mut Child, child_id: u32) {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+#[cfg(unix)]
+fn process_group_alive(child_id: u32) -> bool {
+    // Signal 0 checks for existence without sending anything.
+    unsafe { libc::killpg(child_id as libc::pid_t, 0) == 0 }
 }
 
 #[cfg(unix)]
@@ -366,6 +337,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A process that exits on SIGTERM must not be waited on for the whole
+    /// grace period.
+    #[test]
+    fn timeout_returns_as_soon_as_the_group_exits() {
+        let start = Instant::now();
+        let result =
+            run_command_tree_with_timeout(shell("exec sleep 5"), Duration::from_millis(100))
+                .unwrap();
+        assert!(result.timed_out);
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// #29: what a runner prints after SIGTERM, before SIGKILL, is kept.
+    #[test]
+    fn output_written_during_the_grace_period_is_captured() {
+        let script = r#"trap 'echo "{\"status\":\"timed_out\",\"tests\":7}"; exit 0' TERM
+            while :; do sleep 0.05; done"#;
+        let result =
+            run_command_tree_with_timeout(shell(script), Duration::from_millis(150)).unwrap();
+        assert!(result.timed_out);
+        assert!(
+            output_text(&result.stdout).contains(r#""tests":7"#),
+            "stdout: {:?}",
+            result.stdout
+        );
+    }
+
+    #[test]
+    fn cancel_flag_kills_a_running_command() {
+        let flag = std::sync::Arc::new(std::sync::RwLock::new(false));
+        let setter = {
+            let flag = flag.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                *flag.write().unwrap() = true;
+            })
+        };
+        let start = Instant::now();
+        let result =
+            super::run_command_tree(shell("sleep 10"), Duration::from_secs(30), Some(&flag))
+                .unwrap();
+        setter.join().unwrap();
+        assert!(result.cancelled);
+        assert!(!result.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

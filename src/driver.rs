@@ -8,12 +8,12 @@ use std::{
 use marauders::CustomLanguage;
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 use serde_json::{Map, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     manager::Manager,
     open_pbt_format::Status,
-    process::run_command_tree_with_timeout,
+    process::{run_command_tree, CommandOutput},
     store::{Metric, Store},
     workload::{Capability, Command, Step, Steps, Workload, WorkloadManifest},
 };
@@ -70,6 +70,48 @@ pub(crate) struct RunConfig {
     /// For Cross mode only: the consumer's `test` capability steps and tags.
     /// Realized per-batch with the input filepath injected as `${inputs}`.
     pub(crate) consumer_test: Option<ConsumerSteps>,
+    /// Set by the job manager to stop the run; also kills a running trial.
+    pub(crate) cancel_flag: Option<Arc<RwLock<bool>>>,
+}
+
+/// Run `cmd` under `timeout`, killing it early if `run_config`'s job is
+/// cancelled. A cancelled command becomes a [`Cancelled`] error and records
+/// no metric, so the trial runs again when the experiment is resumed.
+fn run_trial_command(
+    cmd: std::process::Command,
+    timeout: Duration,
+    cancel_flag: &Option<Arc<RwLock<bool>>>,
+    what: &dyn std::fmt::Display,
+) -> anyhow::Result<CommandOutput> {
+    let output = run_command_tree(cmd, timeout, cancel_flag.as_deref())
+        .with_context(|| format!("Failed to run command '{what}'"))?;
+    if output.cancelled {
+        return Err(anyhow::Error::new(Cancelled));
+    }
+    Ok(output)
+}
+
+/// Default cap on a single setup or build step, in seconds. Override with
+/// `--params build_timeout=SECONDS`; `0` means no limit.
+const DEFAULT_BUILD_TIMEOUT_SECS: f64 = 2.0 * 60.0 * 60.0;
+
+fn build_timeout(params: &HashMap<String, String>) -> anyhow::Result<Duration> {
+    let secs = match params.get("build_timeout") {
+        None => DEFAULT_BUILD_TIMEOUT_SECS,
+        Some(v) => v
+            .parse::<f64>()
+            .ok()
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .with_context(|| {
+                format!("--params build_timeout must be a number of seconds, got '{v}'")
+            })?,
+    };
+    // Duration::MAX overflows `Instant + Duration`; a century is "no limit".
+    Ok(if secs == 0.0 {
+        Duration::from_secs(100 * 365 * 24 * 60 * 60)
+    } else {
+        Duration::from_secs_f64(secs)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -580,8 +622,37 @@ fn run_remaining_trials_parallel(
 /// 4. Realize the consumer's `test` capability steps with `${inputs}` bound to the tempfile path.
 /// 5. Run the consumer's test steps; the final step's stdout is the campaign-result JSON.
 /// 6. Accumulate per-sample durations against the overall timeout; log FoundBug or keep going.
-#[allow(clippy::too_many_arguments)]
 fn run_cross(
+    mgr: Arc<Mutex<Manager>>,
+    context: Object,
+    step: &Command,
+    run_config: &RunConfig,
+    params: &HashMap<String, String>,
+    tags: &HashMap<String, Vec<String>>,
+) -> anyhow::Result<Status> {
+    match run_cross_inner(mgr.clone(), context.clone(), step, run_config, params, tags) {
+        Err(e) if !is_cancelled(&e) => {
+            // Unparseable sampler or consumer output used to return without
+            // recording anything, so the trial re-ran on every resume.
+            tracing::error!("Cross-mode trial failed: {e:#}");
+            let mut context = context;
+            context.insert(
+                "status".to_owned(),
+                Value::String(Status::Aborted.to_string()),
+            );
+            context.insert("error".to_owned(), Value::String(format!("{e:#}")));
+            let mut mgr = mgr.lock().unwrap();
+            mgr.require_store_mut()?.push(Metric {
+                data: context,
+                hash: run_config.experiment_hash.clone(),
+            })?;
+            Ok(Status::Aborted)
+        }
+        other => other,
+    }
+}
+
+fn run_cross_inner(
     mgr: Arc<Mutex<Manager>>,
     mut context: Object,
     step: &Command,
@@ -595,6 +666,10 @@ fn run_cross(
         .ok_or_else(|| anyhow::anyhow!("run_cross called without consumer_test in RunConfig"))?;
 
     let timeout = Duration::from_secs_f64(run_config.timeout);
+    // `total_time` sums the durations the producer reports, which can stay
+    // at zero (an empty batch, or zero-length samples), so the loop is also
+    // bounded by wall-clock time, and each command gets only what is left.
+    let deadline = Instant::now() + timeout;
 
     let mut total_time = Duration::default();
     let mut total_passed = 0;
@@ -602,11 +677,24 @@ fn run_cross(
     let mut total_samples = 0;
 
     while total_time < timeout {
-        // sample the command; a wall-clock cap keeps a hung producer from
-        // stalling the harness past the experiment timeout
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            tracing::info!(
+                "Wall-clock timeout reached after {:?}, stopping the run",
+                timeout
+            );
+            break;
+        }
         tracing::debug!("sampling command: {}", step);
-        let sampler = run_command_tree_with_timeout(std::process::Command::from(step), timeout)
-            .with_context(|| format!("Failed to run command '{}'", step));
+        let sampler = match run_trial_command(
+            std::process::Command::from(step),
+            remaining,
+            &run_config.cancel_flag,
+            step,
+        ) {
+            Err(e) if is_cancelled(&e) => return Err(e),
+            other => other,
+        };
 
         match sampler {
             Ok(output) => {
@@ -684,7 +772,19 @@ fn run_cross(
                     temp_file.path().display()
                 );
 
-                let results = run_consumer_test(&consumer.steps, &cparams, &consumer.tags, timeout);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let results = run_consumer_test(
+                    &consumer.steps,
+                    &cparams,
+                    &consumer.tags,
+                    remaining,
+                    &run_config.cancel_flag,
+                );
+                if let Err(e) = &results {
+                    if is_cancelled(e) {
+                        return Err(results.unwrap_err());
+                    }
+                }
 
                 let Ok(results) = results else {
                     tracing::error!("Failed to run consumer test");
@@ -857,6 +957,7 @@ fn run_consumer_test(
     params: &HashMap<String, String>,
     tags: &HashMap<String, Vec<String>>,
     timeout: Duration,
+    cancel_flag: &Option<Arc<RwLock<bool>>>,
 ) -> anyhow::Result<Object> {
     let realized = realize_steps(steps, params, tags)?;
 
@@ -865,7 +966,7 @@ fn run_consumer_test(
         let decided = step.decide(params, tags)?;
         let cmd = std::process::Command::from(&decided);
         tracing::debug!("Running consumer step: {}", decided);
-        let output = run_command_tree_with_timeout(cmd, timeout)
+        let output = run_trial_command(cmd, timeout, cancel_flag, &decided)
             .with_context(|| format!("Failed to run consumer step '{}'", decided))?;
         if output.timed_out {
             anyhow::bail!("consumer step '{}' timed out after {:?}", decided, timeout);
@@ -902,21 +1003,44 @@ fn run_subprocess(
 ) -> anyhow::Result<Status> {
     tracing::debug!("Running command: {}", step);
 
-    let output = run_command_tree_with_timeout(cmd, Duration::from_secs_f64(run_config.timeout))
-        .with_context(|| format!("Failed to run command '{}'", step));
+    let output = run_trial_command(
+        cmd,
+        Duration::from_secs_f64(run_config.timeout),
+        &run_config.cancel_flag,
+        step,
+    );
 
     tracing::trace!("metadata: {:?}", context);
 
     match output {
+        Err(e) if is_cancelled(&e) => Err(e),
         Ok(output) if output.timed_out => {
             tracing::warn!("Process timed out after {} seconds", run_config.timeout);
-            let stdout = output.stdout.join("\n");
-            let stderr = output.stderr.join("\n");
-            if !stdout.trim().is_empty() {
-                tracing::debug!("partial stdout before timeout: {}", stdout);
-            }
-            if !stderr.trim().is_empty() {
-                tracing::debug!("partial stderr before timeout: {}", stderr);
+
+            // The process group got SIGTERM and a grace period before
+            // SIGKILL. A runner that catches SIGTERM can print its result in
+            // that window (#29); keep it rather than dropping its counts.
+            let logs = {
+                let mut mgr = mgr.lock().unwrap();
+                log_process_lines(
+                    None,
+                    &output.stdout,
+                    &output.stderr,
+                    mgr.require_store_mut()?,
+                    &run_config.experiment_hash,
+                    &context,
+                )?
+            };
+            if !logs.is_empty() {
+                let reported_timeout = logs.iter().any(|l| {
+                    l.get("status").and_then(Value::as_str)
+                        == Some(Status::TimedOut.to_string().as_str())
+                });
+                return Ok(if reported_timeout {
+                    Status::TimedOut
+                } else {
+                    Status::Unknown
+                });
             }
 
             context.insert(
@@ -1004,13 +1128,41 @@ fn run_subprocess(
     }
 }
 
+/// Run one setup or build step in `build_dir` (or its own `run_at`) under
+/// `timeout`, returning its exit status and captured output.
+fn run_build_step(
+    step: &Command,
+    build_dir: &Path,
+    timeout: Duration,
+    cancel_flag: &Option<Arc<RwLock<bool>>>,
+) -> anyhow::Result<(std::process::ExitStatus, String, String)> {
+    let mut cmd = std::process::Command::from(step);
+    if step.run_at.is_none() {
+        cmd.current_dir(build_dir);
+    }
+    let output = run_trial_command(cmd, timeout, cancel_flag, step)?;
+    let stdout = output.stdout.join("\n");
+    let stderr = output.stderr.join("\n");
+    if output.timed_out {
+        anyhow::bail!(
+            "'{step}' did not finish within {timeout:?} (raise it with --params build_timeout=SECONDS, 0 for no limit)\nstderr: {stderr}"
+        );
+    }
+    let status = output
+        .status
+        .ok_or_else(|| anyhow::anyhow!("'{step}' returned no status without timing out"))?;
+    Ok((status, stdout, stderr))
+}
+
 pub(crate) fn build(
     build_dir: &Path,
     setup_steps: &[Step],
     build_steps: &[Step],
     params: &HashMap<String, String>,
     tags: &HashMap<String, Vec<String>>,
+    cancel_flag: &Option<Arc<RwLock<bool>>>,
 ) -> anyhow::Result<()> {
+    let timeout = build_timeout(params)?;
     tracing::info!("running check commands...");
     let setup_steps =
         realize_steps(setup_steps, params, tags).context("Failed to realize setup steps")?;
@@ -1021,34 +1173,20 @@ pub(crate) fn build(
         let step = step.decide(params, tags)?;
         tracing::debug!("step is evaluated to '{step}'");
 
-        let mut cmd = std::process::Command::from(&step);
-        if let Some(dir) = step.run_at {
-            cmd.current_dir(dir);
-        } else {
-            cmd.current_dir(build_dir);
-        }
+        let (status, stdout, stderr) = run_build_step(&step, build_dir, timeout, cancel_flag)
+            .context("Failed to execute setup command")?;
 
-        let output = cmd.output().context("Failed to execute setup command")?;
-
-        if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::info!(
-                "[✗] '{}' failed",
-                step.command.clone() + " " + &step.args.join(" ")
-            );
+        if !status.success() {
+            tracing::info!("[✗] '{}' failed", step);
             if !stdout.trim().is_empty() {
                 tracing::info!("--- check stdout ---\n{}", stdout.trim_end());
             }
             if !stderr.trim().is_empty() {
                 tracing::info!("--- check stderr ---\n{}", stderr.trim_end());
             }
-            anyhow::bail!("check command failed with status: {}", output.status);
+            anyhow::bail!("check command failed with status: {}", status);
         } else {
-            tracing::info!(
-                "[✓] '{}' passed",
-                step.command.clone() + " " + &step.args.join(" ")
-            );
+            tracing::info!("[✓] '{}' passed", step);
         }
     }
     tracing::info!("check commands are successfull.");
@@ -1063,28 +1201,16 @@ pub(crate) fn build(
         let step = step.decide(params, tags)?;
         tracing::debug!("step is evaluated to '{step}'");
 
-        let mut cmd = std::process::Command::from(&step);
-        if let Some(dir) = &step.run_at {
-            cmd.current_dir(dir);
-        } else {
-            cmd.current_dir(build_dir);
-        }
-
-        let output = cmd
-            .output()
-            .inspect_err(|e| {
-                tracing::error!("Failed to execute build command '{}': {}", step, e);
-            })
+        let (status, stdout, stderr) = run_build_step(&step, build_dir, timeout, cancel_flag)
             .with_context(|| format!("Failed to execute build command '{}'", step))?;
 
-        if !output.status.success() {
+        if !status.success() {
             tracing::info!("[✗] '{}' failed", step);
-            tracing::debug!("command: {}", step);
-            tracing::debug!("stdout: {}", String::from_utf8_lossy(&output.stdout));
+            tracing::debug!("stdout: {}", stdout);
             anyhow::bail!(
                 "build command failed with status: {}\nstderr: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
+                status,
+                stderr
             );
         } else {
             tracing::info!("[✓] '{}' passed", step);
@@ -1338,6 +1464,7 @@ pub(crate) fn run_experiment(
             &workload.steps.build,
             &base_params,
             &workload.steps.tags,
+            &cancel_flag,
         )?;
 
         if let (Some(pw), Some(pp)) = (&producer_workload, &producer_path) {
@@ -1347,6 +1474,7 @@ pub(crate) fn run_experiment(
                 &pw.steps.build,
                 &base_params,
                 &pw.steps.tags,
+                &cancel_flag,
             )?;
         }
 
@@ -1392,6 +1520,7 @@ pub(crate) fn run_experiment(
                 mode: test.mode.clone(),
                 producer: producer_path.clone(),
                 consumer_test: consumer_test.clone(),
+                cancel_flag: cancel_flag.clone(),
             };
 
             let result = run(
@@ -1551,6 +1680,41 @@ mod tests {
         assert!(!matches(serde_json::json!(["a", "b"]), &["a"]));
         assert!(matches(serde_json::json!([]), &[]));
         assert!(matches(serde_json::json!(["b", "a"]), &["a", "b"]));
+    }
+
+    #[test]
+    fn build_timeout_param() {
+        let p = |v: &str| HashMap::from([("build_timeout".to_string(), v.to_string())]);
+        assert_eq!(
+            build_timeout(&HashMap::new()).unwrap(),
+            Duration::from_secs_f64(DEFAULT_BUILD_TIMEOUT_SECS)
+        );
+        assert_eq!(build_timeout(&p("90")).unwrap(), Duration::from_secs(90));
+        assert!(build_timeout(&p("0")).unwrap() > Duration::from_secs(365 * 24 * 3600));
+        assert!(build_timeout(&p("-1")).is_err());
+        assert!(build_timeout(&p("soon")).is_err());
+    }
+
+    /// Regression: setup and build steps ran with no timeout, so a wedged
+    /// build hung the whole experiment.
+    #[cfg(unix)]
+    #[test]
+    fn hung_build_step_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = Step::Command {
+            command: "sleep".into(),
+            args: vec!["30".into()],
+            run_at: None,
+            mitigation: None,
+            env: HashMap::new(),
+        };
+        let params = HashMap::from([("build_timeout".to_string(), "0.2".to_string())]);
+        let start = Instant::now();
+        let err = build(dir.path(), &[], &[step], &params, &HashMap::new(), &None)
+            .err()
+            .expect("a hung build step must fail");
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
