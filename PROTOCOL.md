@@ -160,3 +160,15 @@ The `result` object follows the following structure, `schemas/result.json` conta
     "discarded": 0,
 }
 ```
+
+### Timeouts
+
+ETNA runs each trial in its own process group. When the trial's `timeout`
+passes, the group gets `SIGTERM`, then `SIGKILL` one second later. A runner
+that catches `SIGTERM` and prints a result line (for example
+`{"status": "timed_out", "tests": 1234, ...}`) in that second has it recorded
+as the trial's result, with its counts. Otherwise the trial is recorded as
+`timed_out` with no counts. The budget is available to steps as `${timeout}`.
+
+Setup and build steps are capped at two hours each by default; pass
+`--params build_timeout=SECONDS` to change that (`0` for no limit).
