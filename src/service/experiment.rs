@@ -608,14 +608,7 @@ pub fn list_tests(experiment_path: &std::path::Path) -> ServiceResult<Vec<TestIn
 /// pass them straight from percent-decoded URL segments, so reject anything
 /// that could escape that directory (`../`, separators, absolute paths).
 fn validate_test_name(test_name: &str) -> ServiceResult<()> {
-    if test_name.is_empty()
-        || test_name.contains('/')
-        || test_name.contains('\\')
-        || test_name.contains("..")
-    {
-        bail!("Invalid test name: {:?}", test_name);
-    }
-    Ok(())
+    crate::fs_util::validate_path_component("test", test_name)
 }
 
 /// Get the content of a specific test file
