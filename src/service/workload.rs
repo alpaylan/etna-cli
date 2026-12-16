@@ -193,6 +193,7 @@ pub fn add_workload(
         if manifest.name.is_empty() {
             bail!("etna.toml at '{}' must declare a non-empty `name`", url);
         }
+        crate::fs_util::validate_path_component("workload", &manifest.name)?;
         if !tmp_dir.join("steps.json").exists() {
             bail!(
                 "Workload repo '{}' is missing a `steps.json` at its root",

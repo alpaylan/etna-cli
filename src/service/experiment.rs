@@ -38,9 +38,14 @@ fn resolve_experiment_root(path: Option<std::path::PathBuf>) -> anyhow::Result<s
             bail!("Provided path '{}' is not a directory", path.display());
         }
 
-        Ok(path)
+        // Store absolute paths only: a relative path in experiments.json
+        // resolves against whatever directory a later command runs from.
+        path.canonicalize()
+            .with_context(|| format!("Failed to resolve path '{}'", path.display()))
     } else {
-        std::env::current_dir().context("Failed to get current directory")
+        std::env::current_dir()
+            .and_then(|d| d.canonicalize())
+            .context("Failed to get current directory")
     }
 }
 
@@ -52,12 +57,19 @@ pub fn register_experiment(
 ) -> ServiceResult<ExperimentInfo> {
     let experiment_path = resolve_experiment_root(path)?;
 
-    let name = name.unwrap_or_else(|| {
-        let file_name = experiment_path
+    let name = match name {
+        Some(name) => name,
+        None => experiment_path
             .file_name()
-            .expect("Experiment path is canonicalized, should not fail");
-        file_name.to_string_lossy().to_string()
-    });
+            .map(|f| f.to_string_lossy().to_string())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot infer an experiment name from '{}'; pass one explicitly",
+                    experiment_path.display()
+                )
+            })?,
+    };
+    crate::fs_util::validate_path_component("experiment", &name)?;
 
     tracing::trace!("registering experiment with name '{name}'");
 
@@ -119,19 +131,40 @@ pub fn create_experiment(
     } = options;
 
     tracing::trace!("creating new experiment with name '{name}'");
+    crate::fs_util::validate_path_component("experiment", &name)?;
 
     let root_path = resolve_experiment_root(path)?;
     let experiment_path = root_path.join(&name);
 
     match (experiment_path.exists(), overwrite) {
         (true, true) => {
-            tracing::debug!("--overwrite flag is set, removing existing experiment directory");
-            fs::remove_dir_all(&experiment_path).with_context(|| {
+            // Only ever replace something that is already an etna experiment
+            // (or an empty directory), and move it to the trash rather than
+            // deleting it, so a mistyped name can't wipe unrelated data.
+            let is_experiment = experiment_path.join("etna.toml").is_file();
+            let is_empty_dir = fs::read_dir(&experiment_path)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+            if !is_experiment && !is_empty_dir {
+                bail!(
+                    "Refusing to overwrite '{}': it is not an etna experiment (no etna.toml)",
+                    experiment_path.display()
+                );
+            }
+            tracing::debug!(
+                "--overwrite flag is set, moving existing experiment directory to trash"
+            );
+            let trashed = super::trash::move_to_trash(&experiment_path).with_context(|| {
                 format!(
-                    "Failed to remove existing experiment directory at '{}'",
+                    "Failed to move existing experiment directory at '{}' to trash",
                     experiment_path.display()
                 )
-            })?
+            })?;
+            tracing::info!(
+                "Moved the previous '{}' to '{}'",
+                experiment_path.display(),
+                trashed.display()
+            );
         }
         (true, false) => {
             bail!(
@@ -313,6 +346,7 @@ pub fn clone_experiment(
         if manifest.name.is_empty() {
             bail!("etna.toml at '{}' must declare a non-empty `name`", url);
         }
+        crate::fs_util::validate_path_component("experiment", &manifest.name)?;
 
         if mgr.get_experiment(&manifest.name).is_some() {
             bail!("Experiment '{}' is already registered", manifest.name);
@@ -723,12 +757,20 @@ pub fn delete_test(experiment_path: &std::path::Path, test_name: &str) -> Servic
 
 /// Get experiment by path (from current directory)
 pub fn get_experiment_from_current_dir(mgr: &Manager) -> ServiceResult<ExperimentInfo> {
-    let current_dir = std::env::current_dir().context("Failed to get current directory")?;
+    let current_dir = std::env::current_dir()
+        .and_then(|d| d.canonicalize())
+        .context("Failed to get current directory")?;
 
+    // Experiments can nest (one checked out inside another's tree); the
+    // innermost, i.e. longest, registered path is the one we're in.
     let experiment = mgr
         .experiments
         .values()
-        .find(|exp| current_dir.starts_with(&exp.path))
+        .filter(|exp| {
+            let path = exp.path.canonicalize().unwrap_or_else(|_| exp.path.clone());
+            current_dir.starts_with(path)
+        })
+        .max_by_key(|exp| exp.path.components().count())
         .cloned()
         .ok_or_else(|| {
             anyhow::anyhow!(
