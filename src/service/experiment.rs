@@ -609,11 +609,7 @@ pub fn run_experiment_at(
 
     let mut failures = Vec::new();
     for test in &all_tests {
-        if let Some(ref flag) = cancel_flag {
-            if *flag.read().unwrap() {
-                return Err(anyhow::Error::new(crate::driver::Cancelled));
-            }
-        }
+        crate::driver::check_cancelled(&cancel_flag)?;
 
         tracing::info!("Running test: {}", test);
         if let Err(e) = driver_run_experiment(
