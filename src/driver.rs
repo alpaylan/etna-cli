@@ -179,6 +179,7 @@ fn task_to_strings(task: &HashMap<String, serde_json::Value>) -> HashMap<String,
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn metric_matches<'a>(
     m: &'a Metric,
     language: Option<&str>,
@@ -1711,8 +1712,7 @@ mod tests {
         let params = HashMap::from([("build_timeout".to_string(), "0.2".to_string())]);
         let start = Instant::now();
         let err = build(dir.path(), &[], &[step], &params, &HashMap::new(), &None)
-            .err()
-            .expect("a hung build step must fail");
+            .expect_err("a hung build step must fail");
         assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
         assert!(start.elapsed() < Duration::from_secs(5));
     }

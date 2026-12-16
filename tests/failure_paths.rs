@@ -52,8 +52,7 @@ fn missing_workload_returns_error() {
 
     let bogus = fx.etna_home().join("does-not-exist");
     let err = wl_svc::add_workload(&mgr, &meta, bogus.to_str().unwrap(), None)
-        .err()
-        .expect("add_workload should fail for a missing workload");
+        .expect_err("add_workload should fail for a missing workload");
     let msg = format!("{err:?}").to_lowercase();
     assert!(
         msg.contains("does-not-exist") || msg.contains("clone") || msg.contains("not found"),
@@ -101,8 +100,7 @@ fn invalid_mode_json_fails_run() {
         },
         None,
     )
-    .err()
-    .expect("run_experiment should fail on bogus mode JSON");
+    .expect_err("run_experiment should fail on bogus mode JSON");
     let msg = format!("{err:?}");
     assert!(
         msg.to_lowercase().contains("mode")
@@ -162,9 +160,7 @@ fn cancel_flag_aborts_run() {
     *flag_flipper.write().unwrap() = true;
 
     let result = t.join().expect("run thread panicked");
-    let err = result
-        .err()
-        .expect("run_experiment should report cancellation");
+    let err = result.expect_err("run_experiment should report cancellation");
     let msg = format!("{err:?}").to_lowercase();
     assert!(
         msg.contains("cancel"),
@@ -286,8 +282,7 @@ fn overwrite_only_replaces_experiments_and_keeps_them_in_trash() {
     std::fs::create_dir_all(root.join("data")).unwrap();
     std::fs::write(root.join("data/precious.txt"), "x").unwrap();
     let err = exp_svc::create_experiment(&mut mgr, opts(true))
-        .err()
-        .expect("overwrite of a non-experiment directory should fail");
+        .expect_err("overwrite of a non-experiment directory should fail");
     assert!(
         format!("{err:#}").contains("not an etna experiment"),
         "{err:#}"
@@ -367,8 +362,7 @@ fn failing_task_fails_the_run_but_later_tasks_still_run() {
         },
         None,
     )
-    .err()
-    .expect("a failing task must fail the run");
+    .expect_err("a failing task must fail the run");
     assert!(
         format!("{err:#}").contains("1 of 2 task(s) failed"),
         "{err:#}"
@@ -457,7 +451,7 @@ fn a_second_concurrent_run_of_an_experiment_is_refused() {
             None,
         )
     };
-    let err = run().err().expect("a concurrent run must be refused");
+    let err = run().expect_err("a concurrent run must be refused");
     assert!(format!("{err:#}").contains("already being run"), "{err:#}");
 
     drop(held);

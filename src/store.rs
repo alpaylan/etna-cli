@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    io::{Seek, Write as _},
-    path::PathBuf,
-};
+use std::{fs, io::Write as _, path::PathBuf};
 
 use anyhow::Ok;
 use serde_derive::{Deserialize, Serialize};
@@ -83,40 +79,6 @@ impl Store {
         self.metrics.push(metric);
 
         Ok(self.metrics.len())
-    }
-
-    pub(crate) fn retain<F>(&mut self, f: F)
-    where
-        F: Fn(&Metric) -> bool,
-    {
-        let mut store_file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.path)
-            .expect("Failed to open store file for writing");
-        let mut writer = std::io::BufWriter::new(&mut store_file);
-        writer
-            .seek(std::io::SeekFrom::Start(0))
-            .expect("Failed to seek to start of store file");
-        let mut retained_metrics = Vec::new();
-
-        for (i, metric) in self.metrics.iter().enumerate() {
-            if f(metric) {
-                let canonical = Metric {
-                    data: canonicalize_fields(metric.data.clone()),
-                    hash: metric.hash.clone(),
-                };
-                if i > 0 {
-                    writer.write_all(b"\n").expect("Failed to write newline");
-                }
-                serde_json::to_writer(&mut writer, &canonical)
-                    .expect("Failed to write metric to store file");
-                retained_metrics.push(canonical);
-            }
-        }
-        writer.flush().expect("Failed to flush writer");
-        self.metrics = retained_metrics;
     }
 }
 

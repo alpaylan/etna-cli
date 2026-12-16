@@ -186,7 +186,7 @@ impl Step {
                 elaborates.push(param);
             }
         }
-        for (tag, _) in tags.iter() {
+        for tag in tags.keys() {
             if step.contains(&format!("!{{{}}}", tag)) {
                 elaborates.push(tag);
             }
@@ -773,8 +773,7 @@ mod step_tests {
         let params = HashMap::from([("p".to_string(), "v".to_string())]);
         let err = step
             .realize(&params, &HashMap::new())
-            .err()
-            .expect("expected an error");
+            .expect_err("expected an error");
         assert!(format!("{err}").contains("not a tag"));
     }
 }

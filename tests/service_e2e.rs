@@ -88,7 +88,7 @@ fn read_metrics(exp_path: &Path) -> Vec<serde_json::Value> {
         .unwrap_or_else(|e| panic!("failed to open {}: {}", store.display(), e));
     BufReader::new(f)
         .lines()
-        .filter_map(Result::ok)
+        .map_while(Result::ok)
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
         .collect()

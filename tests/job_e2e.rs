@@ -118,7 +118,7 @@ fn job_manager_cancels_a_live_run() {
     jm.cancel_job(&job_id).expect("cancel_job");
 
     let run_result = t.join().expect("run thread panicked");
-    let err = run_result.err().expect("cancelled run should be Err");
+    let err = run_result.expect_err("cancelled run should be Err");
     assert!(
         format!("{err:?}").to_lowercase().contains("cancel"),
         "expected cancel in error: {err:?}"

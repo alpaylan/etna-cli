@@ -203,10 +203,7 @@ pub fn looks_like_url(spec: &str) -> bool {
     }
     // Absolute filesystem paths — test fixtures pass these as URLs to
     // `git submodule add`.
-    if spec.starts_with('/') {
-        return true;
-    }
-    false
+    spec.starts_with('/')
 }
 
 #[cfg(test)]

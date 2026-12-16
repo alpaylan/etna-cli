@@ -140,7 +140,7 @@ impl HttpFetcher for BlockingHttp {
 pub enum FetchOutcome {
     /// Successfully fetched and parsed. Patch-fetch warnings (if any) were
     /// logged and the missing entries are absent from `detail.patches`.
-    Ok { detail: WorkloadDetail },
+    Ok { detail: Box<WorkloadDetail> },
     /// Manifest was absent — usually an old catalog entry pointing at a repo
     /// that predates the `etna.toml` convention.
     MissingManifest,
@@ -242,13 +242,13 @@ pub fn fetch_remote_detail<H: HttpFetcher>(entry: &WorkloadEntry, http: &H) -> F
     };
 
     FetchOutcome::Ok {
-        detail: WorkloadDetail {
+        detail: Box::new(WorkloadDetail {
             manifest,
             readme_md,
             bugs_md,
             tasks_md,
             patches,
-        },
+        }),
     }
 }
 
