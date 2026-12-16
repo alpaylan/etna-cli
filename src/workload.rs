@@ -748,19 +748,22 @@ mod step_tests {
         let tags = HashMap::new();
 
         // Guard parameter is not set at all.
-        let err = matcher.decide(&HashMap::new(), &tags).err().expect("expected an error");
+        let err = matcher
+            .decide(&HashMap::new(), &tags)
+            .err()
+            .expect("expected an error");
         assert!(format!("{err}").contains("not a known parameter"));
 
         // Guard is set but matches no option or tag.
         let params = HashMap::from([("strategy".to_string(), "z".to_string())]);
-        let err = matcher.decide(&params, &tags).err().expect("expected an error");
+        let err = matcher
+            .decide(&params, &tags)
+            .err()
+            .expect("expected an error");
         assert!(format!("{err}").contains("no Match option fits"));
 
         // A plain command resolves.
-        assert_eq!(
-            cmd_step("ok").decide(&params, &tags).unwrap().command,
-            "ok"
-        );
+        assert_eq!(cmd_step("ok").decide(&params, &tags).unwrap().command, "ok");
     }
 
     #[test]
@@ -768,7 +771,10 @@ mod step_tests {
         // `!{p}` where p is a param, not a tag, used to panic("missing tag").
         let step = cmd_step("run --x !{p}");
         let params = HashMap::from([("p".to_string(), "v".to_string())]);
-        let err = step.realize(&params, &HashMap::new()).err().expect("expected an error");
+        let err = step
+            .realize(&params, &HashMap::new())
+            .err()
+            .expect("expected an error");
         assert!(format!("{err}").contains("not a tag"));
     }
 }

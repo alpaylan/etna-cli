@@ -618,10 +618,7 @@ fn run_cross(
                     );
                     context.insert(
                         "error".to_owned(),
-                        Value::String(format!(
-                            "sampler '{}' exited with status {}",
-                            step, status
-                        )),
+                        Value::String(format!("sampler '{}' exited with status {}", step, status)),
                     );
                     let mut mgr = mgr.lock().unwrap();
                     mgr.require_store_mut()?.push(Metric {
@@ -663,8 +660,7 @@ fn run_cross(
                     temp_file.path().display()
                 );
 
-                let results =
-                    run_consumer_test(&consumer.steps, &cparams, &consumer.tags, timeout);
+                let results = run_consumer_test(&consumer.steps, &cparams, &consumer.tags, timeout);
 
                 let Ok(results) = results else {
                     tracing::error!("Failed to run consumer test");
@@ -1519,10 +1515,18 @@ mod tests {
         let task = HashMap::new();
 
         let good = metric_with_mutations(serde_json::json!(["insert_1"]));
-        assert!(
-            metric_matches(&good, None, None, Some(&muts), &task, None, None, None, None)
-                .is_some()
-        );
+        assert!(metric_matches(
+            &good,
+            None,
+            None,
+            Some(&muts),
+            &task,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_some());
 
         let bad = metric_with_mutations(serde_json::json!([1]));
         assert!(

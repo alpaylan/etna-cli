@@ -136,7 +136,10 @@ mod tests {
             ("10.5s4m", Duration::from_millis(250_500)),
             ("1h2m3s4ms5us6ns", Duration::new(3723, 4_005_006)),
             ("39h9m14.425s", Duration::new(140_954, 425_000_000)),
-            ("9223372036s854ms775us807ns", Duration::new(9_223_372_036, 854_775_807)),
+            (
+                "9223372036s854ms775us807ns",
+                Duration::new(9_223_372_036, 854_775_807),
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(parse(input).unwrap(), expected, "input: {input:?}");
@@ -146,7 +149,10 @@ mod tests {
     #[test]
     fn truncates_below_nanosecond_precision() {
         assert_eq!(parse("0.5ns").unwrap(), Duration::ZERO);
-        assert_eq!(parse("0.9999999999s").unwrap(), Duration::new(0, 999_999_999));
+        assert_eq!(
+            parse("0.9999999999s").unwrap(),
+            Duration::new(0, 999_999_999)
+        );
         assert_eq!(
             parse("0.123456789123456789123456789s").unwrap(),
             Duration::new(0, 123_456_789)
@@ -156,13 +162,35 @@ mod tests {
     #[test]
     fn rejects_invalid_inputs() {
         let cases = [
-            "", "   ", "5", "ms", ".", ".ms", "1.4.3ms", "1..5s", "..5s", "5..s", "-5s",
-            "1e3ms", "43xs", "1h30", "+5s", "1s,500ms", "5s-3s", "٤٣ms",
+            "",
+            "   ",
+            "5",
+            "ms",
+            ".",
+            ".ms",
+            "1.4.3ms",
+            "1..5s",
+            "..5s",
+            "5..s",
+            "-5s",
+            "1e3ms",
+            "43xs",
+            "1h30",
+            "+5s",
+            "1s,500ms",
+            "5s-3s",
+            "٤٣ms",
             "99999999999999999999999999999999999999999999h",
             // bare zeros (Go accepts these; we require a unit)
-            "0", "-0", "+0",
+            "0",
+            "-0",
+            "+0",
             // calendar units and other-language formats
-            "1w", "1y", "1month", "PT1H30M", "1:23",
+            "1w",
+            "1y",
+            "1month",
+            "PT1H30M",
+            "1:23",
         ];
         for input in cases {
             assert!(parse(input).is_err(), "input {input:?} should be rejected");
@@ -172,17 +200,39 @@ mod tests {
     #[test]
     fn accepts_all_unit_aliases() {
         let families: &[(&[&str], Duration)] = &[
-            (&["ns", "nanos", "nanosecond", "nanoseconds"], Duration::from_nanos(1)),
-            (&["us", "µs", "μs", "micros", "microsecond", "microseconds"], Duration::from_micros(1)),
-            (&["ms", "millis", "millisecond", "milliseconds"], Duration::from_millis(1)),
-            (&["s", "sec", "secs", "second", "seconds"], Duration::from_secs(1)),
-            (&["m", "min", "mins", "minute", "minutes"], Duration::from_secs(60)),
-            (&["h", "hr", "hrs", "hour", "hours"], Duration::from_secs(3600)),
+            (
+                &["ns", "nanos", "nanosecond", "nanoseconds"],
+                Duration::from_nanos(1),
+            ),
+            (
+                &["us", "µs", "μs", "micros", "microsecond", "microseconds"],
+                Duration::from_micros(1),
+            ),
+            (
+                &["ms", "millis", "millisecond", "milliseconds"],
+                Duration::from_millis(1),
+            ),
+            (
+                &["s", "sec", "secs", "second", "seconds"],
+                Duration::from_secs(1),
+            ),
+            (
+                &["m", "min", "mins", "minute", "minutes"],
+                Duration::from_secs(60),
+            ),
+            (
+                &["h", "hr", "hrs", "hour", "hours"],
+                Duration::from_secs(3600),
+            ),
             (&["d", "day", "days"], Duration::from_secs(86_400)),
         ];
         for (aliases, expected) in families {
             for alias in *aliases {
-                assert_eq!(parse(&format!("1{alias}")).unwrap(), *expected, "unit: {alias}");
+                assert_eq!(
+                    parse(&format!("1{alias}")).unwrap(),
+                    *expected,
+                    "unit: {alias}"
+                );
             }
         }
     }
@@ -194,7 +244,10 @@ mod tests {
             Duration::new(u64::MAX, 0)
         );
         assert!(parse("18446744073709551616s").is_err());
-        assert_eq!(parse(&format!("{:?}", Duration::MAX)).unwrap(), Duration::MAX);
+        assert_eq!(
+            parse(&format!("{:?}", Duration::MAX)).unwrap(),
+            Duration::MAX
+        );
     }
 
     /// Precision cases from Go's `time.ParseDuration` test table. Integer
@@ -205,8 +258,14 @@ mod tests {
     #[test]
     fn go_parse_duration_precision_cases() {
         let cases = [
-            ("9007199254740993ns", Duration::from_nanos(9_007_199_254_740_993)),
-            ("9223372036854775.807us", Duration::new(9_223_372_036, 854_775_807)),
+            (
+                "9007199254740993ns",
+                Duration::from_nanos(9_007_199_254_740_993),
+            ),
+            (
+                "9223372036854775.807us",
+                Duration::new(9_223_372_036, 854_775_807),
+            ),
             ("0.100000000000000000000h", Duration::from_secs(360)),
             ("0.830103483285477580700h", Duration::new(2988, 372_539_827)),
             ("0.3333333333333333333h", Duration::new(1199, 999_999_999)),
@@ -232,7 +291,16 @@ mod tests {
     /// timings with `Debug`.
     #[test]
     fn round_trips_rust_debug_format() {
-        let mut ns_values = vec![0u64, 1, 999, 1_000, 1_001, 430_000, 1_430_000, 1_500_000_000];
+        let mut ns_values = vec![
+            0u64,
+            1,
+            999,
+            1_000,
+            1_001,
+            430_000,
+            1_430_000,
+            1_500_000_000,
+        ];
         for exp in 0..=19 {
             for mantissa in [1u64, 3, 7, 23, 43, 143, 999, 999_999_937] {
                 if let Some(ns) = mantissa.checked_mul(10u64.pow(exp)) {
