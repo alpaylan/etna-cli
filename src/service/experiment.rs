@@ -579,6 +579,11 @@ pub fn run_experiment_at(
         }
     }
 
+    // Two runs of one experiment would apply marauders mutations to the same
+    // workload sources at once and record each other's variants. Hold an
+    // exclusive lock for the whole run; it also covers the CLI vs. server.
+    let _run_lock = lock_experiment_run(&mgr, &experiment)?;
+
     let mut mgr = mgr;
     mgr.set_store_path(experiment.store.clone())?;
     mgr.require_store_mut()?.load_metrics()?;
@@ -645,6 +650,32 @@ pub fn run_experiment_at(
     }
 
     Ok(())
+}
+
+/// Take the per-experiment run lock, or fail if another run (or a mutation
+/// edit through the server) holds it. The lock lives under
+/// `$ETNA_HOME/locks/`, keyed by the experiment's canonical path, so it is
+/// never committed with the experiment.
+pub fn lock_experiment_run(
+    mgr: &Manager,
+    experiment: &ExperimentMetadata,
+) -> anyhow::Result<crate::fs_util::FileLock> {
+    let path = experiment
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| experiment.path.clone());
+    let key = crate::fs_util::fnv1a64(path.to_string_lossy().as_bytes());
+    let lock_path = mgr
+        .config
+        .etna_dir
+        .join("locks")
+        .join(format!("run-{key:016x}.lock"));
+    crate::fs_util::FileLock::try_exclusive(&lock_path)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Experiment '{}' is already being run or modified by another etna process",
+            experiment.name
+        )
+    })
 }
 
 /// List available tests for an experiment

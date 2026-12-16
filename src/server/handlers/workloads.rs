@@ -43,7 +43,7 @@ pub async fn list_workloads(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Vec<WorkloadMetadata>>, ServerError> {
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
 
     let experiment = manager
         .get_experiment(&name)
@@ -60,18 +60,24 @@ pub async fn add_workload(
     Path(name): Path<String>,
     Json(request): Json<AddWorkloadRequest>,
 ) -> Result<Json<AddWorkloadResponse>, ServerError> {
-    let manager = state.manager.read().unwrap();
-
-    let experiment = manager
+    let experiment = state
+        .manager()
         .get_experiment(&name)
         .ok_or_else(|| ServerError::not_found(format!("Experiment not found: {}", name)))?;
 
-    let workload = wl_service::add_workload(
-        &manager,
-        &experiment,
-        &request.spec,
-        request.reference.as_deref(),
-    )?;
+    // Cloning the workload can take minutes; keep it off the async workers
+    // and out from under the manager lock.
+    let workload = tokio::task::spawn_blocking(move || {
+        let manager = crate::manager::Manager::load()?;
+        wl_service::add_workload(
+            &manager,
+            &experiment,
+            &request.spec,
+            request.reference.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ServerError::internal(format!("Add-workload task failed: {e}")))??;
 
     Ok(Json(AddWorkloadResponse { workload }))
 }
@@ -100,7 +106,7 @@ pub async fn get_workload_detail(
     State(state): State<AppState>,
     Path((name, wl)): Path<(String, String)>,
 ) -> Result<Json<WorkloadDetail>, ServerError> {
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
 
     let experiment = manager
         .get_experiment(&name)
@@ -115,13 +121,15 @@ pub async fn remove_workload(
     State(state): State<AppState>,
     Path((name, wl)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let manager = state.manager.read().unwrap();
-
-    let experiment = manager
+    let experiment = state
+        .manager()
         .get_experiment(&name)
         .ok_or_else(|| ServerError::not_found(format!("Experiment not found: {}", name)))?;
 
-    wl_service::remove_workload(&experiment, &wl)?;
+    let wl_for_task = wl.clone();
+    tokio::task::spawn_blocking(move || wl_service::remove_workload(&experiment, &wl_for_task))
+        .await
+        .map_err(|e| ServerError::internal(format!("Remove-workload task failed: {e}")))??;
 
     Ok(Json(serde_json::json!({
         "success": true,

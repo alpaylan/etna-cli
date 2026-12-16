@@ -101,7 +101,7 @@ fn default_visualization_type() -> String {
 pub async fn list_experiments(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ExperimentInfo>>, ServerError> {
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
     let experiments = exp_service::list_experiments(&manager)?;
     Ok(Json(experiments))
 }
@@ -111,7 +111,7 @@ pub async fn get_experiment(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<ExperimentInfo>, ServerError> {
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
     let experiment = exp_service::get_experiment(&manager, &name)?;
     Ok(Json(experiment))
 }
@@ -121,7 +121,7 @@ pub async fn create_experiment(
     State(state): State<AppState>,
     Json(request): Json<CreateExperimentRequest>,
 ) -> Result<Json<CreateExperimentResponse>, ServerError> {
-    let mut manager = state.manager.write().unwrap();
+    let mut manager = state.manager_mut();
 
     let options = CreateExperimentOptions {
         name: request.name,
@@ -139,19 +139,23 @@ pub async fn clone_experiment(
     State(state): State<AppState>,
     Json(request): Json<CloneExperimentRequest>,
 ) -> Result<Json<CloneExperimentResponse>, ServerError> {
-    let mut manager = state.manager.write().unwrap();
-
+    // `git clone` can take minutes: run it off the async workers, and don't
+    // hold the manager lock (which every other request needs) while it does.
     let parent = match request.path {
         Some(p) => PathBuf::from(p),
-        None => manager.config.etna_dir.join("experiments"),
+        None => state.manager().config.etna_dir.join("experiments"),
     };
-
-    let experiment = exp_service::clone_experiment(
-        &mut manager,
-        &request.url,
-        request.reference.as_deref(),
-        Some(parent),
-    )?;
+    let experiment = tokio::task::spawn_blocking(move || {
+        let mut manager = crate::manager::Manager::load()?;
+        exp_service::clone_experiment(
+            &mut manager,
+            &request.url,
+            request.reference.as_deref(),
+            Some(parent),
+        )
+    })
+    .await
+    .map_err(|e| ServerError::internal(format!("Clone task failed: {e}")))??;
 
     Ok(Json(CloneExperimentResponse { experiment }))
 }
@@ -161,12 +165,17 @@ pub async fn delete_experiment(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let mut manager = state.manager.write().unwrap();
-
     // Move the experiment's files into the recoverable trash under
     // `$ETNA_HOME/trash/` instead of permanently deleting them. The trash
-    // sweeps entries older than 30 days on each deletion.
-    exp_service::delete_experiment(&mut manager, &name, true)?;
+    // sweeps entries older than 30 days on each deletion. That can be a
+    // cross-device copy, so it runs off the async workers.
+    let name_for_task = name.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut manager = crate::manager::Manager::load()?;
+        exp_service::delete_experiment(&mut manager, &name_for_task, true)
+    })
+    .await
+    .map_err(|e| ServerError::internal(format!("Delete task failed: {e}")))??;
 
     Ok(Json(serde_json::json!({
         "success": true,
@@ -182,7 +191,7 @@ pub async fn run_experiment(
 ) -> Result<Json<RunExperimentResponse>, ServerError> {
     // Verify the experiment exists
     {
-        let manager = state.manager.read().unwrap();
+        let manager = state.manager();
         let _ = exp_service::get_experiment(&manager, &name)?;
     }
 
@@ -230,7 +239,7 @@ pub async fn run_experiment(
 
         // Get the manager and bind it to the experiment-local store.
         let manager = {
-            let mgr = state_clone.manager.read().unwrap();
+            let mgr = state_clone.manager();
             let Some(experiment) = mgr.get_experiment(&options_clone.experiment_name) else {
                 let _ = state_clone.job_manager.set_job_error(
                     &job_id_clone,
@@ -242,7 +251,7 @@ pub async fn run_experiment(
             let mut manager = crate::manager::Manager {
                 experiments: mgr.experiments.clone(),
                 store: None,
-                config: crate::config::EtnaConfig::get_etna_config().unwrap(),
+                config: mgr.config.clone(),
             };
             if let Err(e) = manager.set_store_path(experiment.store.clone()) {
                 let _ = state_clone
@@ -308,7 +317,7 @@ pub async fn list_tests(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Vec<TestInfo>>, ServerError> {
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
     let experiment = manager
         .get_experiment(&name)
         .ok_or_else(|| ServerError::not_found(format!("Experiment not found: {}", name)))?;
@@ -325,7 +334,7 @@ pub async fn visualize(
 ) -> Result<Json<serde_json::Value>, ServerError> {
     // Verify the experiment exists
     let experiment = {
-        let manager = state.manager.read().unwrap();
+        let manager = state.manager();
         manager
             .get_experiment(&name)
             .ok_or_else(|| ServerError::not_found(format!("Experiment not found: {}", name)))?
@@ -400,7 +409,7 @@ pub async fn get_test(
     State(state): State<AppState>,
     Path(params): Path<TestPathParams>,
 ) -> Result<Json<Vec<TestDefinition>>, ServerError> {
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
     let experiment = manager
         .get_experiment(&params.name)
         .ok_or_else(|| ServerError::not_found(format!("Experiment not found: {}", params.name)))?;
@@ -417,7 +426,7 @@ pub async fn save_test(
     Path(params): Path<TestPathParams>,
     Json(definitions): Json<Vec<TestDefinition>>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
     let experiment = manager
         .get_experiment(&params.name)
         .ok_or_else(|| ServerError::not_found(format!("Experiment not found: {}", params.name)))?;
@@ -437,7 +446,7 @@ pub async fn get_report(
     Path(name): Path<String>,
 ) -> Result<Html<String>, ServerError> {
     let experiment = {
-        let manager = state.manager.read().unwrap();
+        let manager = state.manager();
         manager
             .get_experiment(&name)
             .ok_or_else(|| ServerError::not_found(format!("Experiment not found: {}", name)))?
@@ -460,7 +469,7 @@ pub async fn delete_test(
     State(state): State<AppState>,
     Path(params): Path<TestPathParams>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
     let experiment = manager
         .get_experiment(&params.name)
         .ok_or_else(|| ServerError::not_found(format!("Experiment not found: {}", params.name)))?;

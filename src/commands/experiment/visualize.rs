@@ -298,16 +298,24 @@ fn get_agg_metrics(
 
     tracing::trace!("metrics: {:#?}", &metrics[..]);
 
+    if let Some((m, g)) = metrics.iter().find_map(|m| {
+        aggby
+            .iter()
+            .find(|g| !m.data.contains_key(*g))
+            .map(|g| (m, g))
+    }) {
+        anyhow::bail!(
+            "A metric has no '{g}' field to aggregate by (pass a different --aggby): {:?}",
+            m.data
+        );
+    }
+
     let aggs = aggby
         .iter()
         .map(|g| {
             metrics
                 .iter()
-                .map(|m| {
-                    m.data
-                        .get(g)
-                        .unwrap_or_else(|| panic!("Aggby field '{g}' not found"))
-                })
+                .filter_map(|m| m.data.get(g))
                 .unique()
                 .collect::<Vec<_>>()
         })
@@ -522,15 +530,13 @@ fn draw_bucket_chart(
     mut buckets: Vec<f64>,
     hatched_indices: Vec<usize>,
 ) -> anyhow::Result<()> {
+    ensure_groupby_fields(&agg_metrics, &groupby)?;
     let mut groups = groupby
         .iter()
         .map(|g| {
             agg_metrics
                 .iter()
-                .map(|m| {
-                    m.get(g)
-                        .unwrap_or_else(|| panic!("Groupby field '{g}' not found"))
-                })
+                .filter_map(|m| m.get(g))
                 .unique()
                 .collect::<Vec<_>>()
         })
@@ -999,15 +1005,13 @@ pub fn draw_bar_chart(
 ) -> anyhow::Result<()> {
     tracing::trace!("Drawing bar chart for experiment '{:?}'", experiment.name);
 
+    ensure_groupby_fields(&agg_metrics, &groupby)?;
     let mut groups = groupby
         .iter()
         .map(|g| {
             agg_metrics
                 .iter()
-                .map(|m| {
-                    m.get(g)
-                        .unwrap_or_else(|| panic!("Groupby field '{g}' not found"))
-                })
+                .filter_map(|m| m.get(g))
                 .unique()
                 .collect::<Vec<_>>()
         })
@@ -1455,4 +1459,17 @@ mod tests {
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(csv_field("two\nlines"), "\"two\nlines\"");
     }
+}
+
+/// Every aggregated row must carry every `--groupby` field; a missing one
+/// used to panic mid-chart.
+fn ensure_groupby_fields(rows: &[Map<String, Value>], groupby: &[String]) -> anyhow::Result<()> {
+    for row in rows {
+        if let Some(g) = groupby.iter().find(|g| !row.contains_key(*g)) {
+            anyhow::bail!(
+                "--groupby field '{g}' is not among the aggregated fields (add it to --aggby): {row:?}"
+            );
+        }
+    }
+    Ok(())
 }

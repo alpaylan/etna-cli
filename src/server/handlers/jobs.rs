@@ -61,7 +61,7 @@ pub async fn get_job_metrics(
             crate::server::error::ServerError::not_found("Job has no experiment_name in metadata")
         })?;
 
-    let manager = state.manager.read().unwrap();
+    let manager = state.manager();
     let experiment = manager.get_experiment(experiment_name).ok_or_else(|| {
         ServerError::not_found(format!("Experiment not found: {experiment_name}"))
     })?;

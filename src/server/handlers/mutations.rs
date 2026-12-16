@@ -33,13 +33,38 @@ pub struct FileMutationsQuery {
 fn confine_to_registered(state: &AppState, path: &std::path::Path) -> Result<PathBuf, ServerError> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|_| ServerError::not_found(format!("Path not found: {}", path.display())))?;
-    let manager = state.manager.read().unwrap();
-    let inside_registered = manager
+    Ok(confine_with_experiment(state, path, canonical)?.0)
+}
+
+/// Take the run lock of the experiment containing `path` for a mutation edit.
+fn lock_for_edit(
+    state: &AppState,
+    path: &std::path::Path,
+) -> Result<crate::fs_util::FileLock, ServerError> {
+    let (_, experiment) = confine_with_experiment(state, path, path.to_path_buf())?;
+    let manager = state.manager();
+    crate::service::experiment::lock_experiment_run(&manager, &experiment)
+        .map_err(|e| ServerError::conflict(e.to_string()))
+}
+
+/// Like [`confine_to_registered`], also returning the experiment that
+/// contains the path.
+fn confine_with_experiment(
+    state: &AppState,
+    path: &std::path::Path,
+    canonical: PathBuf,
+) -> Result<(PathBuf, crate::experiment::ExperimentMetadata), ServerError> {
+    let manager = state.manager();
+    let containing = manager
         .experiments
         .values()
-        .any(|meta| std::fs::canonicalize(&meta.path).is_ok_and(|exp| canonical.starts_with(&exp)));
-    if inside_registered {
-        Ok(canonical)
+        .filter(|meta| {
+            std::fs::canonicalize(&meta.path).is_ok_and(|exp| canonical.starts_with(&exp))
+        })
+        .max_by_key(|meta| meta.path.components().count())
+        .cloned();
+    if let Some(meta) = containing {
+        Ok((canonical, meta))
     } else {
         Err(ServerError::bad_request(format!(
             "Path is not inside a registered experiment: {}",
@@ -74,6 +99,8 @@ pub async fn set_mutation(
     Json(request): Json<SetMutationRequest>,
 ) -> Result<Json<MutationOperationResponse>, ServerError> {
     let path = confine_to_registered(&state, &request.path)?;
+    // Changing variants under a running experiment would corrupt its run.
+    let _lock = lock_for_edit(&state, &path)?;
 
     mutation_service::set_mutation(&path, &request.variant, request.glob.as_deref())?;
 
@@ -90,7 +117,7 @@ pub async fn get_workload_mutations(
     Path((experiment_name, workload)): Path<(String, String)>,
 ) -> Result<Json<Vec<String>>, ServerError> {
     let workload_path = {
-        let manager = state.manager.read().unwrap();
+        let manager = state.manager();
         let experiment = manager.get_experiment(&experiment_name).ok_or_else(|| {
             ServerError::not_found(format!("Experiment not found: {}", experiment_name))
         })?;
@@ -121,6 +148,7 @@ pub async fn reset_mutations(
     Json(request): Json<ResetMutationsRequest>,
 ) -> Result<Json<MutationOperationResponse>, ServerError> {
     let path = confine_to_registered(&state, &request.path)?;
+    let _lock = lock_for_edit(&state, &path)?;
 
     mutation_service::reset_mutations(&path)?;
 

@@ -82,3 +82,84 @@ mod tests {
         }
     }
 }
+
+/// An advisory exclusive lock on a file, held until dropped. Used to keep
+/// concurrent etna processes (CLI and server alike) from interleaving
+/// read-modify-write cycles on shared files, or running the same experiment
+/// twice at once. On non-Unix platforms it is a no-op.
+pub struct FileLock {
+    _file: std::fs::File,
+}
+
+impl FileLock {
+    fn open(path: &Path) -> anyhow::Result<std::fs::File> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create '{}'", parent.display()))?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("Failed to open lock file '{}'", path.display()))
+    }
+
+    /// Block until the lock is ours.
+    pub(crate) fn exclusive(path: &Path) -> anyhow::Result<Self> {
+        let file = Self::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("Failed to lock '{}'", path.display()));
+            }
+        }
+        Ok(Self { _file: file })
+    }
+
+    /// Take the lock if it is free; `Ok(None)` if another holder has it.
+    pub(crate) fn try_exclusive(path: &Path) -> anyhow::Result<Option<Self>> {
+        let file = Self::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    return Ok(None);
+                }
+                return Err(err).with_context(|| format!("Failed to lock '{}'", path.display()));
+            }
+        }
+        Ok(Some(Self { _file: file }))
+    }
+}
+
+/// A stable (across processes and etna versions) 64-bit FNV-1a hash, for
+/// naming per-path lock files.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[cfg(all(test, unix))]
+mod lock_tests {
+    use super::FileLock;
+
+    #[test]
+    fn second_try_lock_fails_until_the_first_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let first = FileLock::try_exclusive(&path).unwrap();
+        assert!(first.is_some());
+        assert!(FileLock::try_exclusive(&path).unwrap().is_none());
+        drop(first);
+        assert!(FileLock::try_exclusive(&path).unwrap().is_some());
+    }
+}
