@@ -775,6 +775,7 @@ pub fn save_test(
 
 /// Create a new test file, populating tasks from the workload's `etna.toml`
 /// `[[tasks]]` blocks when available.
+#[allow(clippy::too_many_arguments)]
 pub fn create_test(
     _mgr: &crate::manager::Manager,
     experiment: &crate::experiment::ExperimentMetadata,

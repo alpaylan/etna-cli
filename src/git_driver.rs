@@ -131,6 +131,15 @@ pub(crate) fn commit(repo_path: &Path, message: &str) -> anyhow::Result<String> 
         .find_tree(tree_id)
         .with_context(|| format!("Failed to find tree for repo '{repo_display}'"))?;
 
+    // Nothing changed since HEAD: don't add an empty bot commit (#54).
+    // Every run commits before and after, so these piled up quickly.
+    if let Ok(head) = git_repo.head().and_then(|h| h.peel_to_commit()) {
+        if head.tree_id() == tree_id {
+            debug!("nothing to commit in '{repo_display}', keeping HEAD");
+            return Ok(head.id().to_string());
+        }
+    }
+
     let signature = git2::Signature::now(ETNA_COMMITTER_NAME, ETNA_COMMITTER_EMAIL)
         .with_context(|| format!("Failed to create signature for repo '{repo_display}'"))?;
 
@@ -520,6 +529,16 @@ mod tests {
         }
 
         assert!(git_clone(url, Some("no-such-ref"), &out.path().join("bad")).is_err());
+    }
+
+    #[test]
+    fn commit_skips_when_nothing_changed() {
+        let (up, _, second) = upstream();
+        assert_eq!(commit(up.path(), "noop").unwrap(), second);
+        assert_eq!(git(up.path(), &["rev-list", "--count", "HEAD"]), "2");
+        std::fs::write(up.path().join("g"), "new").unwrap();
+        assert_ne!(commit(up.path(), "real").unwrap(), second);
+        assert_eq!(git(up.path(), &["rev-list", "--count", "HEAD"]), "3");
     }
 
     #[test]

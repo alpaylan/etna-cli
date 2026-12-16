@@ -7,6 +7,7 @@ use crate::{
 
 use crate::error_context::Context;
 
+#[allow(clippy::too_many_arguments)]
 pub fn invoke(
     mgr: Manager,
     experiment: ExperimentMetadata,

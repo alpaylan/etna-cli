@@ -162,7 +162,7 @@ pub async fn clone_experiment(
 
 /// Delete an experiment
 pub async fn delete_experiment(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     // Move the experiment's files into the recoverable trash under

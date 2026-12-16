@@ -189,7 +189,7 @@ where
                 }
                 Ok(n) => {
                     let chunk = &read_buffer[..n];
-                    buffer.lock().unwrap().extend_from_slice(&chunk);
+                    buffer.lock().unwrap().extend_from_slice(chunk);
                     log_output_chunk(stream, chunk, &mut line);
                 }
                 Err(err) => {
