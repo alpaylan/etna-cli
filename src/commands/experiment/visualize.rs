@@ -11,6 +11,7 @@ use crate::{
     error_context::Context,
     experiment::{ExperimentMetadata, Test},
     manager::Manager,
+    open_pbt_format::Outcome,
     store::{Metric, Store},
 };
 
@@ -168,32 +169,8 @@ pub(crate) struct GroupSummary {
     pub(crate) aborted: usize,
 }
 
-/// The outcome a trial reported, normalised across the spellings adapters
-/// use in practice (`found_bug`, `FoundBug`, `failed`; `timed_out`,
-/// `TimedOut`, `timeout`; ...).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    FoundBug,
-    TimedOut,
-    Aborted,
-    Other,
-}
-
 fn outcome(m: &Metric) -> Outcome {
-    let Some(status) = m.data.get("status").and_then(Value::as_str) else {
-        return Outcome::Other;
-    };
-    let key: String = status
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    match key.as_str() {
-        "foundbug" | "failed" | "fail" => Outcome::FoundBug,
-        "timedout" | "timeout" => Outcome::TimedOut,
-        "aborted" | "error" => Outcome::Aborted,
-        _ => Outcome::Other,
-    }
+    Outcome::of(m.data.get("status").and_then(Value::as_str))
 }
 
 /// Aggregate one group of trial metrics with `stat`.

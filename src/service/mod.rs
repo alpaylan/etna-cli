@@ -1,6 +1,7 @@
 pub mod check;
 pub mod config;
 pub mod experiment;
+pub mod experiment_check;
 pub mod job;
 pub mod mutations;
 pub mod site;

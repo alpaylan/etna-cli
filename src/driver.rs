@@ -174,14 +174,16 @@ fn param_value_to_string(value: &Value) -> String {
 }
 
 /// Non-string entries (e.g. `witnesses`) are metadata, not template params.
-fn task_to_strings(task: &HashMap<String, serde_json::Value>) -> HashMap<String, String> {
+pub(crate) fn task_to_strings(
+    task: &HashMap<String, serde_json::Value>,
+) -> HashMap<String, String> {
     task.iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
         .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn metric_matches<'a>(
+pub(crate) fn metric_matches<'a>(
     m: &'a Metric,
     language: Option<&str>,
     workload: Option<&str>,
@@ -1263,6 +1265,37 @@ pub(crate) fn build(
     Ok(())
 }
 
+/// Custom languages from the experiment's own marauders configuration, if
+/// it has one.
+pub(crate) fn experiment_custom_languages(experiment: &ExperimentMetadata) -> Vec<CustomLanguage> {
+    match marauders::Project::new(&experiment.path, None) {
+        Ok(project) => {
+            tracing::trace!(
+                "Using local marauders configuration at '{}'",
+                experiment.path.display()
+            );
+            project
+                .config
+                .map(|cfg| cfg.custom_languages.clone())
+                .unwrap_or_default()
+        }
+        Err(_) => vec![],
+    }
+}
+
+/// The marauders project over a workload's sources: the files of its
+/// language, which is where its mutations live.
+pub(crate) fn workload_project(
+    dir: &Path,
+    language: &str,
+    custom_languages: &Vec<CustomLanguage>,
+) -> anyhow::Result<marauders::Project> {
+    let lang = marauders::Language::name_to_language(language, custom_languages)
+        .with_context(|| format!("language '{}' is not known or supported", language))?;
+    let glob = format!("*.{}", lang.file_extension());
+    marauders::Project::new(dir, Some(&glob))
+}
+
 pub(crate) fn run_experiment(
     mgr: Arc<Mutex<Manager>>,
     test: &Test,
@@ -1284,20 +1317,7 @@ pub(crate) fn run_experiment(
     //     &format!("running experiment {} with test {}", experiment.name, test),
     // )?;
 
-    // If there is a local marauders configuration, use it.
-    let custom_languages = if let Ok(project) = marauders::Project::new(&experiment.path, None) {
-        tracing::trace!(
-            "Using local marauders configuration at '{}'",
-            experiment.path.display()
-        );
-        if let Some(cfg) = project.config {
-            cfg.custom_languages.clone()
-        } else {
-            vec![]
-        }
-    } else {
-        vec![]
-    };
+    let custom_languages = experiment_custom_languages(experiment);
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn aux(
@@ -1337,10 +1357,7 @@ pub(crate) fn run_experiment(
         });
 
         // Apply marauders mutations to the primary target only.
-        let lang = marauders::Language::name_to_language(&primary_lang, &custom_languages)
-            .with_context(|| format!("language '{}' is not known or supported", primary_lang))?;
-        let glob = format!("*.{}", lang.file_extension());
-        let mut project = marauders::Project::new(&primary_dir, Some(&glob))?;
+        let mut project = workload_project(&primary_dir, &primary_lang, &custom_languages)?;
         marauders::reset_all(&mut project)?;
         for variant in test.mutations.iter() {
             marauders::set_variant(&mut project, variant)?;

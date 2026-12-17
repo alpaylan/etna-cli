@@ -177,6 +177,15 @@ fn visualize_emits_figure_files() {
     let csv = std::fs::read_to_string(figures.join("smoke_partial_raw.csv")).unwrap();
     let header = csv.lines().next().unwrap();
     assert!(header.ends_with("time,solved,trials"), "{header}");
+
+    // The workload's seeded test (tests/T1.json) was never run, so the
+    // checklist has follow-ups but no failures: exit code 2.
+    etna()
+        .args(["experiment", "check", "--name", "viz", "--no-run"])
+        .assert()
+        .code(2)
+        .stdout(predicates::str::contains("passed  [tests resolve] tests/solve_test.json"))
+        .stdout(predicates::str::contains("to do   [store] tests/T1.json"));
     let count = std::fs::read_dir(&figures)
         .unwrap()
         .filter_map(Result::ok)

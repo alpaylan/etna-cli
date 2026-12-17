@@ -185,6 +185,18 @@ pub(crate) fn run() -> anyhow::Result<()> {
             ExperimentCommand::Show {
                         name,
                     } => commands::experiment::show::invoke(mgr, name),
+            ExperimentCommand::Check { name: _, tests, params, no_run, max_replays } => {
+                commands::experiment::check::invoke(
+                    mgr,
+                    experiment.unwrap(),
+                    etna::service::experiment_check::CheckOptions {
+                        tests,
+                        params,
+                        run: !no_run,
+                        max_replays,
+                    },
+                )
+            }
             ExperimentCommand::CreateTest { name: _, workload, test, trials, timeout, mode, mutation } => {
                 commands::experiment::create_test::invoke(
                     mgr,
@@ -340,6 +352,29 @@ enum ExperimentCommand {
         /// Override the path to the metric store (default: <experiment>/store.jsonl)
         #[clap(long)]
         store: Option<PathBuf>,
+    },
+    #[clap(
+        name = "check",
+        about = "Check an experiment for common mistakes: tests that don't resolve, aborted or missing trials, properties that fail on the unmutated program, and bugs that were already there before the mutation"
+    )]
+    Check {
+        /// Name of the experiment to check
+        /// [default: current directory]
+        #[clap(short, long)]
+        name: Option<String>,
+        /// Test file stems to check [default: all tests]
+        #[clap(long)]
+        tests: Vec<String>,
+        /// The `--params` you run the experiment with, so placeholders they
+        /// supply aren't reported as missing
+        #[clap(long, value_parser = parse_key_value)]
+        params: Vec<(String, String)>,
+        /// Only the static checks: don't build or run any workload
+        #[clap(long)]
+        no_run: bool,
+        /// Counterexamples to replay per task, at most
+        #[clap(long, default_value_t = 3)]
+        max_replays: usize,
     },
     #[clap(name = "show", about = "Show the details of an experiment")]
     Show {
@@ -728,6 +763,7 @@ impl Command {
                 ExperimentCommand::Clone { .. } => None,
                 ExperimentCommand::Run { name, .. } => name.as_ref(),
                 ExperimentCommand::Show { name, .. } => Some(name),
+                ExperimentCommand::Check { name, .. } => name.as_ref(),
                 ExperimentCommand::CreateTest { name, .. } => name.as_ref(),
                 ExperimentCommand::AmendTest { name, .. } => name.as_ref(),
                 ExperimentCommand::Visualize { name, .. } => name.as_ref(),
@@ -757,6 +793,7 @@ impl Command {
                 ExperimentCommand::Clone { .. } => false,
                 ExperimentCommand::Run { .. } => true,
                 ExperimentCommand::Show { .. } => true,
+                ExperimentCommand::Check { .. } => true,
                 ExperimentCommand::CreateTest { .. } => true,
                 ExperimentCommand::AmendTest { .. } => true,
                 ExperimentCommand::Visualize { .. } => true,

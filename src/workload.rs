@@ -128,6 +128,60 @@ impl Step {
         }
     }
 
+    /// Every `${name}` this step (or any `Match` option under it) uses.
+    pub(crate) fn placeholders(&self) -> std::collections::BTreeSet<String> {
+        let re = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap();
+        let mut out = std::collections::BTreeSet::new();
+        self.visit_strings(&mut |text| {
+            for cap in re.captures_iter(text) {
+                out.insert(cap[1].to_string());
+            }
+        });
+        out
+    }
+
+    /// Every parameter a `Match` under this step switches on.
+    pub(crate) fn guards(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        fn walk(step: &Step, out: &mut std::collections::BTreeSet<String>) {
+            if let Step::Match { value, options } = step {
+                out.insert(value.clone());
+                for option in options.values() {
+                    walk(option, out);
+                }
+            }
+        }
+        walk(self, &mut out);
+        out
+    }
+
+    fn visit_strings(&self, f: &mut impl FnMut(&str)) {
+        match self {
+            Step::Command {
+                command,
+                args,
+                run_at,
+                env,
+                ..
+            } => {
+                f(command);
+                args.iter().for_each(|a| f(a));
+                if let Some(r) = run_at {
+                    f(r);
+                }
+                for (k, v) in env {
+                    f(k);
+                    f(v);
+                }
+            }
+            Step::Match { options, .. } => {
+                for option in options.values() {
+                    option.visit_strings(f);
+                }
+            }
+        }
+    }
+
     pub(crate) fn contains(&self, k: &str) -> bool {
         let result = match self {
             Step::Command { command, args, .. } => {
