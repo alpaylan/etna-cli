@@ -58,7 +58,7 @@ check first are under **Behaviour changes**.
 
 ### Fixed
 
-- Unknown custom-language mutations were invisible to marauders unless the
+- Mutations in custom-language workloads were invisible to marauders unless the
   workload shipped its own `marauder.toml`.
 - Test-file string params reached commands with their JSON quotes.
 - Cross mode could loop forever on zero-duration samples; non-s-expression
