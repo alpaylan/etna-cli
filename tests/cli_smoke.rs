@@ -157,6 +157,26 @@ fn visualize_emits_figure_files() {
         figures.join("smoke_raw.csv").exists(),
         "smoke_raw.csv not produced"
     );
+
+    // `--stat partial` takes the same inputs and adds no new failure modes.
+    etna()
+        .args([
+            "experiment",
+            "visualize",
+            "--name",
+            "viz",
+            "--figure",
+            "smoke_partial",
+            "--tests",
+            "solve_test",
+            "--stat",
+            "partial",
+        ])
+        .assert()
+        .success();
+    let csv = std::fs::read_to_string(figures.join("smoke_partial_raw.csv")).unwrap();
+    let header = csv.lines().next().unwrap();
+    assert!(header.ends_with("time,solved,trials"), "{header}");
     let count = std::fs::read_dir(&figures)
         .unwrap()
         .filter_map(Result::ok)

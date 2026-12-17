@@ -11,7 +11,6 @@ use crate::{
     error_context::Context,
     experiment::{ExperimentMetadata, Test},
     manager::Manager,
-    open_pbt_format::Status,
     store::{Metric, Store},
 };
 
@@ -66,7 +65,8 @@ fn csv_field(value: &str) -> String {
 }
 
 /// Writes metric cells in the same order as the header emitted by
-/// `get_agg_metrics`: aggby fields, then discards, tests, shrinks, time.
+/// `get_agg_metrics`: aggby fields, then discards, tests, shrinks, time, and
+/// the group's solved and trial counts.
 pub(crate) fn write_row<W: std::io::Write>(
     writer: &mut W,
     metric: &serde_json::Value,
@@ -85,6 +85,11 @@ pub(crate) fn write_row<W: std::io::Write>(
             v.as_f64()
                 .map_or("NaN".to_string(), |t| format!("{:.*}", precision, t))
         }));
+    }
+    for field in ["solved", "trials"] {
+        if let Some(n) = metric.get(field).and_then(serde_json::Value::as_u64) {
+            row.push(n.to_string());
+        }
     }
 
     tracing::debug!("Writing row: {:?}", row);
@@ -130,6 +135,142 @@ fn sum_metrics<'a>(
     Ok(acc)
 }
 
+/// How a group of trials becomes one number per field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Stat {
+    /// The mean over the group, which requires every trial to have finished
+    /// (any timeout makes the group NaN). Comparisons stay apples to apples.
+    #[default]
+    All,
+    /// The median over the group, reported whenever more than half the
+    /// trials found the bug. Unfinished trials count as slower than every
+    /// finished one, which makes the median exact despite the timeouts.
+    Partial,
+}
+
+impl Display for Stat {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Stat::All => write!(f, "all"),
+            Stat::Partial => write!(f, "partial"),
+        }
+    }
+}
+
+/// One group's aggregate: (discards, tests, shrinks, time in seconds), each
+/// NaN when the statistic is undefined, and the counts behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GroupSummary {
+    pub(crate) values: (f64, f64, f64, f64),
+    /// Trials that found the bug.
+    pub(crate) solved: usize,
+    pub(crate) trials: usize,
+    pub(crate) aborted: usize,
+}
+
+/// The outcome a trial reported, normalised across the spellings adapters
+/// use in practice (`found_bug`, `FoundBug`, `failed`; `timed_out`,
+/// `TimedOut`, `timeout`; ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    FoundBug,
+    TimedOut,
+    Aborted,
+    Other,
+}
+
+fn outcome(m: &Metric) -> Outcome {
+    let Some(status) = m.data.get("status").and_then(Value::as_str) else {
+        return Outcome::Other;
+    };
+    let key: String = status
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match key.as_str() {
+        "foundbug" | "failed" | "fail" => Outcome::FoundBug,
+        "timedout" | "timeout" => Outcome::TimedOut,
+        "aborted" | "error" => Outcome::Aborted,
+        _ => Outcome::Other,
+    }
+}
+
+/// Aggregate one group of trial metrics with `stat`.
+///
+/// An aborted trial is a harness error, not a measurement, so it makes the
+/// group NaN under either statistic.
+///
+/// `All` keeps the historical behaviour: any timeout gives NaN, otherwise
+/// the mean of every trial.
+///
+/// `Partial` counts only trials that found the bug as solved. Every other trial
+/// (timed out, or finished without finding the bug) is right-censored: its
+/// true time-to-failure exceeds anything observed. Ranking those last, the
+/// median is exact as long as more than half the trials are solved, because
+/// the middle rank(s) then all fall on solved trials. With fewer, it is NaN.
+pub(crate) fn summarize_group(group: &[&Metric], stat: Stat) -> anyhow::Result<GroupSummary> {
+    let nan = (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    let trials = group.len();
+    let count = |o| group.iter().filter(|m| outcome(m) == o).count();
+    let aborted = count(Outcome::Aborted);
+    let solved = count(Outcome::FoundBug);
+    let summary = |values| GroupSummary {
+        values,
+        solved,
+        trials,
+        aborted,
+    };
+
+    if trials == 0 || aborted > 0 {
+        return Ok(summary(nan));
+    }
+
+    match stat {
+        Stat::All => {
+            if count(Outcome::TimedOut) > 0 {
+                return Ok(summary(nan));
+            }
+            let sums = sum_metrics(group.iter().copied())?;
+            let n = trials as f64;
+            Ok(summary((sums.0 / n, sums.1 / n, sums.2 / n, sums.3 / n)))
+        }
+        Stat::Partial => {
+            if solved * 2 <= trials {
+                return Ok(summary(nan));
+            }
+            let solved_metrics: Vec<&Metric> = group
+                .iter()
+                .copied()
+                .filter(|m| outcome(m) == Outcome::FoundBug)
+                .collect();
+            let mut fields: [Vec<f64>; 4] = Default::default();
+            for m in &solved_metrics {
+                let (d, t, s, time) = sum_metrics(std::iter::once(*m))?;
+                for (column, v) in fields.iter_mut().zip([d, t, s, time]) {
+                    column.push(v);
+                }
+            }
+            let censored = trials - solved;
+            let [d, t, s, time] = fields.map(|column| censored_median(column, censored));
+            Ok(summary((d, t, s, time)))
+        }
+    }
+}
+
+/// Median of `observed` plus `censored` values known only to exceed all of
+/// them. The caller guarantees `observed.len() > censored`, so the middle
+/// rank(s) are observed values.
+fn censored_median(mut observed: Vec<f64>, censored: usize) -> f64 {
+    observed.sort_by(f64::total_cmp);
+    let n = observed.len() + censored;
+    if n % 2 == 1 {
+        observed[n / 2]
+    } else {
+        (observed[n / 2 - 1] + observed[n / 2]) / 2.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn invoke(
     _mgr: Manager,
@@ -143,6 +284,7 @@ pub fn invoke(
     max: Option<f64>,
     typ_: VisualizationType,
     hatched: Vec<usize>,
+    stat: Stat,
 ) -> anyhow::Result<()> {
     tracing::trace!("visualizing experiment with name '{:?}'", experiment.name);
 
@@ -154,7 +296,7 @@ pub fn invoke(
         .context("Failed to load the store for visualization")?;
     store.load_metrics()?;
 
-    let agg_metrics = get_agg_metrics(&experiment, &store, &figure_name, &tests, &aggby)?;
+    let agg_metrics = get_agg_metrics(&experiment, &store, &figure_name, &tests, &aggby, stat)?;
 
     tracing::trace!("Aggregated metrics: {:#?}", agg_metrics);
 
@@ -197,6 +339,7 @@ fn get_agg_metrics(
     figure_name: &str,
     tests: &[String],
     aggby: &[String],
+    stat: Stat,
 ) -> anyhow::Result<Vec<serde_json::Map<std::string::String, serde_json::Value>>> {
     let figures_path = experiment.path.join("figures");
 
@@ -288,7 +431,11 @@ fn get_agg_metrics(
     let mut top_row = aggby
         .iter()
         .map(|a| a.as_str())
-        .chain(["discards", "tests", "shrinks", "time"].iter().copied())
+        .chain(
+            ["discards", "tests", "shrinks", "time", "solved", "trials"]
+                .iter()
+                .copied(),
+        )
         .collect::<Vec<_>>()
         .join(",");
     top_row.push('\n');
@@ -343,147 +490,24 @@ fn get_agg_metrics(
             }
             tracing::trace!("Group: {:#?}", agg);
             tracing::trace!("Number of metrics in agg: {}", agg_metrics.len());
-            // if it timed out or aborted, we want to return NaN.
-
-            let timed_out = agg_metrics.iter().find_map(|m| {
-                m.data
-                    .get("status")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|t| {
-                        if t == Status::TimedOut.to_string().as_str() {
-                            tracing::debug!("Metric {:?} has timed out", m.data);
-                            m.data.get("timeout").and_then(serde_json::Value::as_f64)
-                        } else {
-                            None
-                        }
-                    })
-            });
-
-            if let Some(timeout) = timed_out {
-                tracing::warn!("Some metrics in group {:?} timed out", agg);
-                let mut data = serde_json::Map::new();
-                for (i, key) in aggby.iter().enumerate() {
-                    if let Some(v) = agg.get(i) {
-                        data.insert(key.clone(), (*v).clone());
-                    }
-                }
-                data.insert("discards".to_string(), serde_json::Value::from(f64::NAN));
-                data.insert("tests".to_string(), serde_json::Value::from(f64::NAN));
-                data.insert("shrinks".to_string(), serde_json::Value::from(f64::NAN));
-                data.insert(
-                    "time".to_string(),
-                    serde_json::Value::from(format!("{timeout}s")),
+            let group: Vec<&Metric> = agg_metrics.iter().map(|m| **m).collect();
+            let summary = summarize_group(&group, stat)?;
+            if summary.aborted > 0 {
+                tracing::error!(
+                    "{} of {} trials in group {:?} were aborted",
+                    summary.aborted,
+                    summary.trials,
+                    agg
                 );
-                let data = serde_json::Value::Object(data);
-                tracing::trace!("Returning timeout data: {:#?}", data);
-                let _ = write_row(&mut raw_data_file, &data, aggby);
-                return Ok(data.as_object().cloned());
+            } else if summary.solved < summary.trials {
+                tracing::warn!(
+                    "{} of {} trials in group {:?} did not find the bug",
+                    summary.trials - summary.solved,
+                    summary.trials,
+                    agg
+                );
             }
-
-            let aborted = agg_metrics.iter().find_map(|m| {
-                m.data
-                    .get("status")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|t| {
-                        if t == Status::Aborted.to_string().as_str() {
-                            tracing::debug!("Metric {:?} has aborted", m.data);
-                            Some(true)
-                        } else {
-                            None
-                        }
-                    })
-            });
-
-            if let Some(true) = aborted {
-                tracing::error!("Some metrics in group {:?} were aborted", agg);
-                let mut data = serde_json::Map::new();
-                for (i, key) in aggby.iter().enumerate() {
-                    if let Some(v) = agg.get(i) {
-                        data.insert(key.clone(), (*v).clone());
-                    }
-                }
-                data.insert("discards".to_string(), serde_json::Value::from(f64::NAN));
-                data.insert("tests".to_string(), serde_json::Value::from(f64::NAN));
-                data.insert("shrinks".to_string(), serde_json::Value::from(f64::NAN));
-                data.insert("time".to_string(), serde_json::Value::from(f64::NAN));
-                let data = serde_json::Value::Object(data);
-                tracing::trace!("Returning aborted data: {:#?}", data);
-                let _ = write_row(&mut raw_data_file, &data, aggby);
-                return Ok(data.as_object().cloned());
-            }
-
-            // let aborted = agg_metrics.iter().any(|m| {
-            //     m.data
-            //         .get("status")
-            //         .map(serde_json::Value::as_str)
-            //         .unwrap()
-            //         .map(|t| t == "aborted")
-            //         .unwrap()
-            // });
-            // if aborted {
-            //     tracing::warn!("Some metrics in group {:?} were aborted", agg);
-            //     let data = serde_json::json!({
-            //         "language": agg[0],
-            //         "workload": agg[1],
-            //         "strategy": agg[2],
-            //         "property": agg[3],
-            //         "mutations": agg[4],
-            //         "cross": agg[5],
-            //         "discards": f64::NAN,
-            //         "tests": f64::NAN,
-            //         "shrinks": f64::NAN,
-            //         "time": f64::NAN,
-            //     });
-            //     tracing::trace!("Returning aborted data: {:#?}", data);
-            //     let _ = write_row(&mut raw_data_file, &data, &aggby);
-            //     return data.as_object().cloned();
-            // }
-
-            // let finished_or_gave_up = agg_metrics.iter().any(|m| {
-            //     m.data
-            //         .get("status")
-            //         .map(serde_json::Value::as_str)
-            //         .unwrap()
-            //         .map(|t| t == "finished" || t == "gave_up")
-            //         .unwrap()
-            // });
-
-            // if finished_or_gave_up {
-            //     tracing::warn!("Some metrics in group {:?} finished or gave up", agg);
-            //     let data = serde_json::json!({
-            //         "language": agg[0],
-            //         "workload": agg[1],
-            //         "strategy": agg[2],
-            //         "property": agg[3],
-            //         "mutations": agg[4],
-            //         "cross": agg[5],
-            //         "discards": f64::NAN,
-            //         "tests": f64::NAN,
-            //         "shrinks": f64::NAN,
-            //         "time": f64::NAN,
-            //     });
-            //     tracing::trace!("Returning finished or gave up data: {:#?}", data);
-            //     let _ = write_row(&mut raw_data_file, &data, &aggby);
-            //     return data.as_object().cloned();
-            // }
-
-            let sums = sum_metrics(agg_metrics.iter().copied().copied())?;
-            let avgs = (
-                sums.0 / agg_metrics.len() as f64,
-                sums.1 / agg_metrics.len() as f64,
-                sums.2 / agg_metrics.len() as f64,
-                sums.3 / agg_metrics.len() as f64,
-            );
-
-            tracing::debug!(
-                "Aggregated metrics for group {:?}: \n\
-            Discards: {:.2}, Tests: {:.2}, Shrinks: {:.2}, Time: {:.4} seconds",
-                agg,
-                avgs.0,
-                avgs.1,
-                avgs.2,
-                avgs.3
-            );
+            let avgs = summary.values;
 
             // Build the row dynamically from aggby — its ordering can vary
             // (default is workload/strategy/property/mutations/mode; not every
@@ -499,6 +523,8 @@ fn get_agg_metrics(
             data.insert("tests".to_string(), serde_json::Value::from(avgs.1));
             data.insert("shrinks".to_string(), serde_json::Value::from(avgs.2));
             data.insert("time".to_string(), serde_json::Value::from(avgs.3));
+            data.insert("solved".to_string(), summary.solved.into());
+            data.insert("trials".to_string(), summary.trials.into());
             let data = serde_json::Value::Object(data);
             tracing::debug!("Writing to {}: {:#?}", raw_data_path.display(), data);
             let _ = write_row(&mut raw_data_file, &data, aggby);
@@ -1376,6 +1402,87 @@ mod tests {
         Metric {
             data,
             hash: "test".into(),
+        }
+    }
+
+    fn trial(status: &str, time: &str, tests: f64) -> Metric {
+        let mut m = metric(0.0, tests, 0.0, time);
+        m.data.insert("status".into(), status.into());
+        m.data.insert("timeout".into(), 60.0.into());
+        m
+    }
+
+    fn summarize(trials: &[Metric], stat: Stat) -> GroupSummary {
+        let group: Vec<&Metric> = trials.iter().collect();
+        summarize_group(&group, stat).unwrap()
+    }
+
+    #[test]
+    fn all_is_the_mean_and_needs_every_trial() {
+        let solved = [
+            trial("found_bug", "1s", 10.0),
+            trial("found_bug", "3s", 30.0),
+        ];
+        let s = summarize(&solved, Stat::All);
+        assert_eq!(s.values, (0.0, 20.0, 0.0, 2.0));
+        assert_eq!((s.solved, s.trials), (2, 2));
+
+        let one_timeout = [
+            trial("found_bug", "1s", 10.0),
+            trial("timed_out", "60s", 99.0),
+        ];
+        assert!(summarize(&one_timeout, Stat::All).values.3.is_nan());
+    }
+
+    /// Unsolved trials rank after every solved one, so with a majority solved
+    /// the median is exact.
+    #[test]
+    fn partial_is_the_censored_median_with_a_majority_solved() {
+        let group = [
+            trial("found_bug", "4s", 40.0),
+            trial("failed", "1s", 10.0),
+            trial("timed_out", "60s", 999.0),
+            trial("found_bug", "2s", 20.0),
+            trial("passed", "5s", 500.0),
+        ];
+        // Ranks: 1s, 2s, 4s, >, > -> median is the 3rd, 4s.
+        let s = summarize(&group, Stat::Partial);
+        assert_eq!(s.values.3, 4.0);
+        assert_eq!(s.values.1, 40.0);
+        assert_eq!((s.solved, s.trials), (3, 5));
+
+        // Even count: 4 trials, 3 solved -> mean of ranks 2 and 3.
+        let even = [
+            trial("found_bug", "1s", 0.0),
+            trial("found_bug", "2s", 0.0),
+            trial("found_bug", "6s", 0.0),
+            trial("timed_out", "60s", 0.0),
+        ];
+        assert_eq!(summarize(&even, Stat::Partial).values.3, 4.0);
+    }
+
+    #[test]
+    fn partial_is_nan_without_a_strict_majority() {
+        let half = [
+            trial("found_bug", "1s", 0.0),
+            trial("timed_out", "60s", 0.0),
+        ];
+        let s = summarize(&half, Stat::Partial);
+        assert!(s.values.3.is_nan());
+        assert_eq!((s.solved, s.trials), (1, 2));
+    }
+
+    #[test]
+    fn an_aborted_trial_makes_the_group_nan_either_way() {
+        let group = [
+            trial("found_bug", "1s", 0.0),
+            trial("found_bug", "1s", 0.0),
+            trial("aborted", "0s", 0.0),
+        ];
+        for stat in [Stat::All, Stat::Partial] {
+            let s = summarize(&group, stat);
+            assert!(s.values.3.is_nan(), "{stat}");
+            assert_eq!(s.aborted, 1);
         }
     }
 

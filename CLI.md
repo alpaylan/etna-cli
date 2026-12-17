@@ -137,7 +137,22 @@ Options:
       --max <MAX>
   -v, --visualization-type <TYPE>  # default: bucket   | bucket | bar | line
       --hatched <IDX,IDX,...>      # 0-indexed group indices to render with hatching
+      --stat <STAT>                # default: all      | all | partial
 ```
+
+`--stat` decides how each group's trials become one value:
+
+- `all` (default): the mean over the group, which requires every trial to
+  finish. A single timeout makes the group NaN, so compared groups always
+  cover the same trials.
+- `partial`: the median, reported when more than half of the group's trials
+  found the bug. Trials that didn't (timed out, or finished without finding
+  it) count as slower than every trial that did. That makes the median exact
+  despite the timeouts.
+
+Under both, an aborted trial (a harness error) makes its group NaN. The raw
+CSV (`figures/<figure>_raw.csv`) ends with `solved` and `trials` columns, so
+the solve rate is always available.
 
 ### `experiment visualize-json`
 
