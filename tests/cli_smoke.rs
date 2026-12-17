@@ -105,6 +105,18 @@ fn visualize_emits_figure_files() {
         .assert()
         .success();
     etna()
+        .args(["workload", "build", "--experiment", "viz", "T1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("workload 'T1' built"));
+    etna()
+        .args(["workload", "test", "--experiment", "viz", "T1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "property=noop strategy=bespoke: passed",
+        ));
+    etna()
         .args([
             "experiment",
             "create-test",

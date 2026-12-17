@@ -35,9 +35,16 @@ pub fn resolve_spec(spec: &str, reference: Option<&str>) -> ServiceResult<Resolv
 
     let index = WorkloadIndex::load()?;
     let entry = index.resolve(spec).ok_or_else(|| {
+        let close = index.suggest(spec, 5);
+        let hint = if close.is_empty() {
+            String::new()
+        } else {
+            format!(" Did you mean: {}?", close.join(", "))
+        };
         anyhow::anyhow!(
-            "Workload '{}' not found in the catalog. Run `etna workload list --kind available` to see what's there, or pass a full git URL.",
-            spec
+            "Workload '{}' not found in the catalog.{} Run `etna workload list --kind available` to see what's there, or pass a full git URL.",
+            spec,
+            hint
         )
     })?;
 
@@ -203,38 +210,47 @@ pub fn add_workload(
         Ok(manifest)
     })();
 
+    let placed: anyhow::Result<(WorkloadManifest, std::path::PathBuf)> = (|| {
+        let manifest = manifest_result?;
+        if experiment.workload_path(&manifest.name).is_some() {
+            bail!(
+                "Workload '{}' is already registered in experiment '{}'",
+                manifest.name,
+                experiment.name
+            );
+        }
+        let dest = workloads_dir.join(&manifest.name);
+        if dest.exists() {
+            bail!(
+                "Workload '{}' already exists in experiment '{}'",
+                manifest.name,
+                experiment.name
+            );
+        }
+        // Reuse the discovery clone as the submodule's checkout, instead of
+        // having `git submodule add` clone the whole repository again.
+        fs::rename(&tmp_dir, &dest)
+            .with_context(|| format!("Failed to move the clone to '{}'", dest.display()))?;
+        Ok((manifest, dest))
+    })();
     if tmp_dir.exists() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
-    let manifest = manifest_result?;
+    let (manifest, dest) = placed?;
 
-    if experiment.workload_path(&manifest.name).is_some() {
-        bail!(
-            "Workload '{}' is already registered in experiment '{}'",
-            manifest.name,
-            experiment.name
-        );
-    }
-
-    let dest = workloads_dir.join(&manifest.name);
-    if dest.exists() {
-        bail!(
-            "Workload '{}' already exists in experiment '{}'",
-            manifest.name,
-            experiment.name
-        );
-    }
-
-    // Phase 2: real add as a submodule, pinned to whatever ref we were given.
+    // Phase 2: register it as a submodule, pinned to whatever ref we were
+    // given. `dest` already holds the checkout, so nothing is cloned again.
     let submodule_path = Path::new("workloads").join(&manifest.name);
-    git_driver::git_submodule_add(&experiment.path, url, reference, &submodule_path).with_context(
-        || {
+    if let Err(e) = git_driver::git_submodule_add(&experiment.path, url, reference, &submodule_path)
+    {
+        let _ = fs::remove_dir_all(&dest);
+        return Err(e).with_context(|| {
             format!(
                 "Failed to add workload '{}' as submodule in experiment '{}'",
                 manifest.name, experiment.name
             )
-        },
-    )?;
+        });
+    }
 
     // Seed tests from the manifest's `[[tasks]]` blocks (no-op if absent).
     // Failure is logged but non-fatal — the workload is still registered.

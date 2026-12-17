@@ -1,7 +1,9 @@
 pub mod add_workload;
+pub mod build;
 pub mod check;
 pub mod doc;
 pub mod list_workloads;
 pub mod remove_workload;
 pub mod site;
+pub mod test;
 pub mod update_index;

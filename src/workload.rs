@@ -21,6 +21,8 @@ pub(crate) struct Command {
     pub(crate) mitigation: Option<String>,
     /// Environment variables to set when running the command.
     pub(crate) env: HashMap<String, String>,
+    /// Run once per workload checkout (setup steps only).
+    pub(crate) once: bool,
 }
 
 impl From<&Command> for std::process::Command {
@@ -68,6 +70,10 @@ pub enum Step {
         mitigation: Option<String>,
         #[serde(skip_serializing_if = "HashMap::is_empty", default)]
         env: HashMap<String, String>,
+        /// Setup steps only: run once per workload checkout rather than
+        /// before every test. See `driver::build`.
+        #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+        once: bool,
     },
     Match {
         value: String,
@@ -89,12 +95,14 @@ impl Step {
                 run_at,
                 mitigation,
                 env,
+                once,
             } => Ok(Command {
                 command: command.clone(),
                 args: args.clone(),
                 run_at: run_at.clone(),
                 mitigation: mitigation.clone(),
                 env: env.clone(),
+                once: *once,
             }),
             Step::Match { value, options } => {
                 let guard = params.get(value).ok_or_else(|| {
@@ -206,6 +214,7 @@ impl Step {
                 run_at,
                 env,
                 mitigation: _,
+                once: _,
             } => {
                 *command = command.replace(s1, s2);
                 *args = args.iter().map(|arg| arg.replace(s1, s2)).collect();
@@ -786,6 +795,7 @@ mod step_tests {
             run_at: None,
             mitigation: None,
             env: HashMap::new(),
+            once: false,
         }
     }
 

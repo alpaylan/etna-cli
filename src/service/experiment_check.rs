@@ -624,7 +624,7 @@ fn check_store(tests: &[(String, Test)], metrics: &[Metric], report: &mut CheckR
 
 /// Run `test` into a scratch store and return what it recorded, along with
 /// the run's error if it had one (its metrics are still worth reading).
-fn probe(
+pub(crate) fn probe(
     experiment: &ExperimentMetadata,
     test: &Test,
     params: &HashMap<String, String>,

@@ -46,6 +46,7 @@ fn collect_used_from_step<'a>(
             run_at,
             mitigation,
             env,
+            ..
         } => {
             for &v in &CANDIDATE_VARIABLES {
                 tracing::trace!("Checking command '{}' for var '{}'", command, v);
@@ -296,6 +297,7 @@ fn to_bash(s: &Step, depth: usize) -> String {
             run_at,
             mitigation,
             env,
+            ..
         } => {
             let mut cmd = String::new();
             cmd.push_str(&" ".repeat(depth * 4));
