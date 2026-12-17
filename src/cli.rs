@@ -190,6 +190,16 @@ pub(crate) fn run() -> anyhow::Result<()> {
             ExperimentCommand::Show {
                         name,
                     } => commands::experiment::show::invoke(mgr, name),
+            ExperimentCommand::Compare { name: _, tests, by, within, figure, confidence, bootstrap, store } => {
+                let mut experiment = experiment.unwrap();
+                if let Some(path) = store {
+                    experiment.store = path;
+                }
+                commands::experiment::compare::invoke(
+                    experiment,
+                    commands::experiment::compare::CompareOptions { tests, by, within, figure, confidence, bootstrap },
+                )
+            }
             ExperimentCommand::Check { name: _, tests, params, no_run, max_replays } => {
                 commands::experiment::check::invoke(
                     mgr,
@@ -380,6 +390,37 @@ enum ExperimentCommand {
         /// Counterexamples to replay per task, at most
         #[clap(long, default_value_t = 3)]
         max_replays: usize,
+    },
+    #[clap(
+        name = "compare",
+        about = "Compare strategies by how fast they find bugs: solve rates and median times with confidence intervals, a stratified log-rank test per pair, and Kaplan-Meier curves"
+    )]
+    Compare {
+        /// Name of the experiment
+        /// [default: current directory]
+        #[clap(short, long)]
+        name: Option<String>,
+        /// Test file stems whose results to compare
+        #[clap(short, long, value_parser, num_args = 1.., value_delimiter = ' ')]
+        tests: Vec<String>,
+        /// The field whose values are compared
+        #[clap(long, default_value = "strategy")]
+        by: String,
+        /// The fields that identify a task (trials are paired and stratified by these)
+        #[clap(long, num_args = 1.., value_delimiter = ' ', default_values_t = vec!["workload".to_string(), "property".to_string(), "mutations".to_string(), "mode".to_string()])]
+        within: Vec<String>,
+        /// Base name of the files written under figures/
+        #[clap(long, default_value = "compare")]
+        figure: String,
+        /// Confidence level for every interval
+        #[clap(long, default_value_t = 0.95)]
+        confidence: f64,
+        /// Bootstrap resamples for the median intervals
+        #[clap(long, default_value_t = 2000)]
+        bootstrap: usize,
+        /// Override the path to the metric store (default: <experiment>/store.jsonl)
+        #[clap(long)]
+        store: Option<PathBuf>,
     },
     #[clap(name = "show", about = "Show the details of an experiment")]
     Show {
@@ -769,6 +810,7 @@ impl Command {
                 ExperimentCommand::Run { name, .. } => name.as_ref(),
                 ExperimentCommand::Show { name, .. } => Some(name),
                 ExperimentCommand::Check { name, .. } => name.as_ref(),
+                ExperimentCommand::Compare { name, .. } => name.as_ref(),
                 ExperimentCommand::CreateTest { name, .. } => name.as_ref(),
                 ExperimentCommand::AmendTest { name, .. } => name.as_ref(),
                 ExperimentCommand::Visualize { name, .. } => name.as_ref(),
@@ -799,6 +841,7 @@ impl Command {
                 ExperimentCommand::Run { .. } => true,
                 ExperimentCommand::Show { .. } => true,
                 ExperimentCommand::Check { .. } => true,
+                ExperimentCommand::Compare { .. } => true,
                 ExperimentCommand::CreateTest { .. } => true,
                 ExperimentCommand::AmendTest { .. } => true,
                 ExperimentCommand::Visualize { .. } => true,

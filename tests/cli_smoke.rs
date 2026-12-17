@@ -178,6 +178,24 @@ fn visualize_emits_figure_files() {
     let header = csv.lines().next().unwrap();
     assert!(header.ends_with("time,solved,trials"), "{header}");
 
+    etna()
+        .args([
+            "experiment",
+            "compare",
+            "--name",
+            "viz",
+            "--tests",
+            "solve_test",
+            "--bootstrap",
+            "50",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("solve rate"));
+    for f in ["compare_summary.csv", "compare_km.csv", "compare_km.svg"] {
+        assert!(figures.join(f).exists(), "{f} not written");
+    }
+
     // The workload's seeded test (tests/T1.json) was never run, so the
     // checklist has follow-ups but no failures: exit code 2.
     etna()

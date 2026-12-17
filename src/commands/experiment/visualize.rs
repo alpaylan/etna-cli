@@ -169,29 +169,7 @@ pub(crate) struct GroupSummary {
     pub(crate) aborted: usize,
 }
 
-fn outcome(m: &Metric) -> Outcome {
-    Outcome::of(m.data.get("status").and_then(Value::as_str))
-}
-
-/// Whether a trial produced a measurement rather than a lower bound.
-///
-/// On a mutated program the measurement is the time to find the bug, so
-/// only a trial that found it counts; one that finished without finding it
-/// (`passed`, `gave_up`) is as censored as one that timed out. On the
-/// unmutated program there is no bug to find, and a trial that finished in
-/// time is the measurement (of the run itself).
-fn is_solved(m: &Metric) -> bool {
-    let mutated = m
-        .data
-        .get("mutations")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    match outcome(m) {
-        Outcome::FoundBug => true,
-        Outcome::TimedOut | Outcome::Aborted => false,
-        Outcome::Other => !mutated,
-    }
-}
+use crate::analysis::{is_solved, outcome};
 
 /// Aggregate one group of trial metrics with `stat`.
 ///
@@ -329,16 +307,14 @@ pub fn invoke(
     }
 }
 
-fn get_agg_metrics(
+/// The store's metrics that belong to `tests` (test file stems): same
+/// workload, mutations, mode, and a task with the metric's strategy and
+/// property. Shared by `visualize` and `compare`.
+pub(crate) fn select_metrics<'a>(
     experiment: &ExperimentMetadata,
-    store: &Store,
-    figure_name: &str,
+    store: &'a Store,
     tests: &[String],
-    aggby: &[String],
-    stat: Stat,
-) -> anyhow::Result<Vec<serde_json::Map<std::string::String, serde_json::Value>>> {
-    let figures_path = experiment.path.join("figures");
-
+) -> anyhow::Result<Vec<&'a Metric>> {
     let tests = tests
         .iter()
         .map(|test| {
@@ -417,6 +393,20 @@ fn get_agg_metrics(
             store.metrics.len()
         );
     }
+
+    Ok(metrics)
+}
+
+fn get_agg_metrics(
+    experiment: &ExperimentMetadata,
+    store: &Store,
+    figure_name: &str,
+    tests: &[String],
+    aggby: &[String],
+    stat: Stat,
+) -> anyhow::Result<Vec<serde_json::Map<std::string::String, serde_json::Value>>> {
+    let figures_path = experiment.path.join("figures");
+    let metrics = select_metrics(experiment, store, tests)?;
 
     let raw_data_path = figures_path.join(format!("{}_raw.csv", figure_name));
     let mut raw_data_file = std::fs::File::create(&raw_data_path).context(format!(
