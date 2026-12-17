@@ -51,9 +51,12 @@ pub fn collect_findings(manifest: &WorkloadManifest, dir: &Path) -> Vec<String> 
     findings
 }
 
+/// Variants of bugs mined from a project's history (a group with a
+/// `source`) are named `<name>_<sha>_<n>`. Hand-written benchmark mutants
+/// (`insert_1`, `delete_4`, ...) declare no source and keep their names.
 fn check_variant_names(manifest: &WorkloadManifest, out: &mut Vec<String>) {
     let re = regex::Regex::new(r"^[a-z][a-z0-9_]*_[0-9a-f]{7,40}_[0-9]+$").unwrap();
-    for g in &manifest.tasks {
+    for g in manifest.tasks.iter().filter(|g| g.source.is_some()) {
         for m in &g.mutations {
             if !re.is_match(m) {
                 out.push(format!(
@@ -126,24 +129,36 @@ fn check_variant_set_matches_marauders(
     }
 }
 
+/// Every property a task names, and every witness test function, must be
+/// defined somewhere in the workload's sources. Workloads in different
+/// languages name and define them differently, so a property `InsertValid`
+/// counts as found when any of `property_insert_valid`, `property_InsertValid`,
+/// `prop_insert_valid` or `prop_InsertValid` is *defined*: after a definition
+/// keyword (`fn`, `def`, `let`, `define`, `theorem`, `Definition`, ...) or at
+/// the start of a line (a Haskell top-level binding).
 fn check_witnesses_and_properties(manifest: &WorkloadManifest, dir: &Path, out: &mut Vec<String>) {
     let src_text = collect_source_text(dir);
     for g in &manifest.tasks {
         for t in &g.tasks {
             let snake = pascal_to_snake(&t.property);
-            let needle = format!("fn property_{}", snake);
-            if !src_text.contains(&needle) {
+            let names = [
+                format!("property_{snake}"),
+                format!("property_{}", t.property),
+                format!("prop_{snake}"),
+                format!("prop_{}", t.property),
+            ];
+            if !names.iter().any(|n| defines(&src_text, n)) {
                 out.push(format!(
-                    "property '{}' (expected fn property_{}) not found under src/ or tests/",
-                    t.property, snake
+                    "property '{}' not defined in the workload's sources (looked for a \
+                     definition of property_{snake}, property_{}, prop_{snake} or prop_{})",
+                    t.property, t.property, t.property
                 ));
             }
             for w in &t.witnesses {
                 if let crate::workload::Witness::TestFn { test_fn, .. } = w {
-                    let needle = format!("fn {}", test_fn);
-                    if !src_text.contains(&needle) {
+                    if !defines(&src_text, test_fn) {
                         out.push(format!(
-                            "witness '{}' not found under src/ or tests/",
+                            "witness '{}' not defined in the workload's sources",
                             test_fn
                         ));
                     }
@@ -151,6 +166,18 @@ fn check_witnesses_and_properties(manifest: &WorkloadManifest, dir: &Path, out: 
             }
         }
     }
+}
+
+/// Whether `text` defines `name` in one of the languages workloads are
+/// written in.
+fn defines(text: &str, name: &str) -> bool {
+    let keywords = "fn|def|let|val|define|theorem|lemma|abbrev|instance|\
+                    Definition|Fixpoint|Theorem|Lemma|Example";
+    let pattern = format!(
+        r"(?m)(?:\b(?:{keywords})\s+\(?\s*|^){}\b",
+        regex::escape(name)
+    );
+    regex::Regex::new(&pattern).is_ok_and(|re| re.is_match(text))
 }
 
 fn check_patch_files_exist(manifest: &WorkloadManifest, dir: &Path, out: &mut Vec<String>) {
@@ -264,6 +291,9 @@ fn check_variant_branches_descend(manifest: &WorkloadManifest, dir: &Path, out: 
     }
 }
 
+/// Source files of the languages ETNA workloads are written in.
+const SOURCE_EXTENSIONS: &[&str] = &["rs", "hs", "lean", "ml", "mli", "rkt", "v", "py"];
+
 fn collect_source_text(dir: &Path) -> String {
     let mut buf = String::new();
     walk_rs(dir, &mut buf);
@@ -283,11 +313,25 @@ fn walk_rs(root: &Path, buf: &mut String) {
         if path.is_dir() {
             // Skip build artefacts, dotdirs (.git, .marauders, .hegel, …),
             // and the workload's own patches directory.
-            if name.starts_with('.') || name == "target" || name == "patches" {
+            if name.starts_with('.')
+                || matches!(
+                    name,
+                    "target"
+                        | "patches"
+                        | "_build"
+                        | "dist-newstyle"
+                        | "node_modules"
+                        | "__pycache__"
+                )
+            {
                 continue;
             }
             walk_rs(&path, buf);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+        } else if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e))
+        {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 buf.push_str(&text);
                 buf.push('\n');
@@ -309,7 +353,50 @@ fn pascal_to_snake(pascal: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::pascal_to_snake;
+
+    /// Regression (#81): only Rust's `fn property_<snake>` was recognised,
+    /// so every property of a Lean, Haskell, OCaml, Racket, Rocq or Python
+    /// workload was reported missing.
+    #[test]
+    fn property_definitions_are_recognised_in_every_workload_language() {
+        for (src, name) in [
+            (
+                "fn property_insert_valid(t: Tree) {}",
+                "property_insert_valid",
+            ),
+            (
+                "def property_InsertValid (t : Tree) : Bool := true",
+                "property_InsertValid",
+            ),
+            (
+                "prop_InsertValid :: Tree -> Bool\nprop_InsertValid t = True",
+                "prop_InsertValid",
+            ),
+            ("let prop_insert_valid t = true", "prop_insert_valid"),
+            ("(define (prop_InsertValid t) #t)", "prop_InsertValid"),
+            (
+                "Definition prop_InsertValid (t : Tree) := true.",
+                "prop_InsertValid",
+            ),
+            (
+                "def prop_insert_valid(t):\n    return True",
+                "prop_insert_valid",
+            ),
+        ] {
+            assert!(defines(src, name), "{name} not found in {src:?}");
+        }
+        // A mention isn't a definition, and a longer name doesn't count.
+        assert!(!defines(
+            "-- see prop_InsertValid below",
+            "prop_InsertValid"
+        ));
+        assert!(!defines(
+            "fn property_insert_valid_twice() {}",
+            "property_insert_valid"
+        ));
+    }
+
+    use super::{defines, pascal_to_snake};
 
     #[test]
     fn pascal_to_snake_basics() {
