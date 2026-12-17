@@ -474,6 +474,38 @@ fn realize_steps(
     Ok(out)
 }
 
+/// Pick the command `step` resolves to, and refuse it if a `${name}` is
+/// still in it: no task field, param or built-in supplied `name`, and the
+/// command would otherwise run with the placeholder as literal text (a
+/// property literally named `${property}`, say) and report misleading
+/// results. `etna experiment check` reports these ahead of a run.
+fn decide_resolved(
+    step: &Step,
+    params: &HashMap<String, String>,
+    tags: &HashMap<String, Vec<String>>,
+) -> anyhow::Result<Command> {
+    let command = step.decide(params, tags)?;
+    let unresolved = Step::Command {
+        command: command.command.clone(),
+        args: command.args.clone(),
+        run_at: command.run_at.clone(),
+        mitigation: None,
+        env: command.env.clone(),
+    }
+    .placeholders();
+    if !unresolved.is_empty() {
+        anyhow::bail!(
+            "'{command}' uses {}, which no task field, test param or --params supplies",
+            unresolved
+                .iter()
+                .map(|n| format!("${{{n}}}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(command)
+}
+
 /// Build the per-trial metric context shared across all modes.
 fn build_context(run_config: &RunConfig, trial: usize) -> Object {
     let mut ctx = serde_json::json!({
@@ -559,7 +591,7 @@ fn dispatch_step(
         step
     };
 
-    let realized = step.decide(params, tags)?;
+    let realized = decide_resolved(step, params, tags)?;
     tracing::trace!("step '{step}' is evaluated to '{realized}' with params: {params:?}");
 
     let cmd = std::process::Command::from(&realized);
@@ -787,14 +819,25 @@ fn run_cross_inner(
                 let samples: Vec<serde_json::Value> = serde_json::from_str(&stdout)
                     .context(format!("Failed to parse output of command '{}'", step))?;
 
-                let (durations, samples) = samples
+                // A sample without a value or time used to become the atom
+                // `unknown` (or an unparseable duration); now it is an
+                // error, which records the trial as aborted.
+                let (durations, samples): (Vec<String>, Vec<String>) = samples
                     .into_iter()
-                    .map(|s| {
-                        let duration = s.get("time").and_then(|v| v.as_str()).unwrap_or("unknown");
-                        let sample = s.get("value").and_then(|v| v.as_str()).unwrap_or("unknown");
-                        (duration.to_string(), sample.to_string())
+                    .enumerate()
+                    .map(|(i, s)| -> anyhow::Result<(String, String)> {
+                        let duration = s
+                            .get("time")
+                            .and_then(|v| v.as_str())
+                            .with_context(|| format!("sample {i} from '{step}' has no \"time\""))?;
+                        let value = s.get("value").and_then(|v| v.as_str()).with_context(|| {
+                            format!("sample {i} from '{step}' has no \"value\"")
+                        })?;
+                        Ok((duration.to_string(), sexp_item(value)))
                     })
-                    .unzip::<String, String, Vec<_>, Vec<_>>();
+                    .collect::<anyhow::Result<Vec<_>>>()?
+                    .into_iter()
+                    .unzip();
 
                 tracing::debug!("{} samples collected", samples.len());
 
@@ -994,6 +1037,77 @@ fn run_cross_inner(
     Ok(Status::TimedOut)
 }
 
+/// One sample as an element of the `(s1 s2 ...)` list the consumer reads.
+///
+/// Samples are usually s-expressions already (`(Node 1 E E)`, `42`) and go in
+/// as they are. Anything that isn't exactly one well-formed datum (several
+/// atoms, unbalanced parentheses, an empty string) would split into several
+/// inputs or corrupt the list, so it goes in as a string literal instead.
+fn sexp_item(sample: &str) -> String {
+    if is_single_sexp(sample) {
+        sample.to_string()
+    } else {
+        let escaped = sample.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+}
+
+/// Whether `s` is exactly one s-expression datum: an atom, a string, or a
+/// balanced parenthesized list, with nothing else around it.
+fn is_single_sexp(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut data = 0; // top-level data started
+    let mut in_atom = false;
+    for c in s.chars() {
+        if in_string {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                if depth == 0 {
+                    data += 1;
+                }
+                in_atom = false;
+                in_string = true;
+            }
+            '(' => {
+                if depth == 0 {
+                    data += 1;
+                }
+                in_atom = false;
+                depth += 1;
+            }
+            ')' => {
+                in_atom = false;
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            c if c.is_whitespace() => in_atom = false,
+            _ => {
+                if depth == 0 && !in_atom {
+                    data += 1;
+                }
+                in_atom = true;
+            }
+        }
+    }
+    depth == 0 && !in_string && data == 1
+}
+
 /// Realize the consumer's `test` capability steps (with `${inputs}` already set in `params`),
 /// execute them in order, and return the final step's stdout parsed as a campaign-result JSON.
 fn run_consumer_test(
@@ -1007,7 +1121,7 @@ fn run_consumer_test(
 
     let mut last_stdout: Option<String> = None;
     for step in &realized {
-        let decided = step.decide(params, tags)?;
+        let decided = decide_resolved(step, params, tags)?;
         let cmd = std::process::Command::from(&decided);
         tracing::debug!("Running consumer step: {}", decided);
         let output = run_trial_command(cmd, timeout, cancel_flag, &decided)
@@ -1214,7 +1328,7 @@ pub(crate) fn build(
     for step in setup_steps.iter() {
         tracing::debug!("running setup step: {}", step);
         // Run the check command
-        let step = step.decide(params, tags)?;
+        let step = decide_resolved(step, params, tags)?;
         tracing::debug!("step is evaluated to '{step}'");
 
         let (status, stdout, stderr) = run_build_step(&step, build_dir, timeout, cancel_flag)
@@ -1242,7 +1356,7 @@ pub(crate) fn build(
     for step in build_steps.iter() {
         // Run the build command
         tracing::debug!("running build step: {}", step);
-        let step = step.decide(params, tags)?;
+        let step = decide_resolved(step, params, tags)?;
         tracing::debug!("step is evaluated to '{step}'");
 
         let (status, stdout, stderr) = run_build_step(&step, build_dir, timeout, cancel_flag)
@@ -1285,6 +1399,12 @@ pub(crate) fn experiment_custom_languages(experiment: &ExperimentMetadata) -> Ve
 
 /// The marauders project over a workload's sources: the files of its
 /// language, which is where its mutations live.
+///
+/// A workload's own `marauder.toml` wins. Otherwise a custom language (one
+/// defined in the experiment's config) is passed to marauders explicitly:
+/// marauders' glob-only constructor knows no custom languages, so their
+/// files were skipped and their mutations could be neither listed nor set.
+#[allow(clippy::ptr_arg)] // marauders takes `&Vec`
 pub(crate) fn workload_project(
     dir: &Path,
     language: &str,
@@ -1292,6 +1412,18 @@ pub(crate) fn workload_project(
 ) -> anyhow::Result<marauders::Project> {
     let lang = marauders::Language::name_to_language(language, custom_languages)
         .with_context(|| format!("language '{}' is not known or supported", language))?;
+    if dir.join("marauder.toml").is_file() {
+        return marauders::Project::new(dir, None);
+    }
+    if let marauders::Language::Custom(custom) = &lang {
+        return marauders::Project::with_config(
+            dir,
+            marauders::ProjectConfig {
+                custom_languages: vec![custom.clone()],
+                ..Default::default()
+            },
+        );
+    }
     let glob = format!("*.{}", lang.file_extension());
     marauders::Project::new(dir, Some(&glob))
 }
@@ -1754,6 +1886,50 @@ mod tests {
         assert!(!matches(serde_json::json!(["a", "b"]), &["a"]));
         assert!(matches(serde_json::json!([]), &[]));
         assert!(matches(serde_json::json!(["b", "a"]), &["a", "b"]));
+    }
+
+    /// Regression: a placeholder no one supplied reached the command as
+    /// literal text.
+    #[test]
+    fn unresolved_placeholders_are_refused() {
+        let step = Step::Command {
+            command: "run".into(),
+            args: vec!["${property}".into(), "${tests}".into()],
+            run_at: None,
+            mitigation: None,
+            env: HashMap::new(),
+        };
+        let tags = HashMap::new();
+        let partial = HashMap::from([("property".to_string(), "p".to_string())]);
+        let realized = step.realize(&partial, &tags).unwrap().remove(0);
+        let Err(err) = decide_resolved(&realized, &partial, &tags) else {
+            panic!("an unresolved placeholder was accepted");
+        };
+        assert!(format!("{err}").contains("${tests}"), "{err}");
+        assert!(!format!("{err}").contains("${property}"), "{err}");
+
+        let full = HashMap::from([
+            ("property".to_string(), "p".to_string()),
+            ("tests".to_string(), "100".to_string()),
+        ]);
+        let realized = step.realize(&full, &tags).unwrap().remove(0);
+        assert_eq!(
+            decide_resolved(&realized, &full, &tags).unwrap().args,
+            ["p", "100"]
+        );
+    }
+
+    #[test]
+    fn cross_samples_stay_one_list_element_each() {
+        for ok in ["42", "(Node 1 E E)", "\"a b\"", "  (x (y z))  ", "foo-bar"] {
+            assert_eq!(sexp_item(ok), ok, "{ok:?} should pass through");
+        }
+        assert_eq!(sexp_item("1 2"), "\"1 2\"");
+        assert_eq!(sexp_item("(unbalanced"), "\"(unbalanced\"");
+        assert_eq!(sexp_item(")("), "\")(\"");
+        assert_eq!(sexp_item(""), "\"\"");
+        assert_eq!(sexp_item("say \"hi\" x"), "\"say \\\"hi\\\" x\"");
+        assert_eq!(sexp_item("(a) (b)"), "\"(a) (b)\"");
     }
 
     #[test]
