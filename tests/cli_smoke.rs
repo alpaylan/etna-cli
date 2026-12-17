@@ -184,7 +184,9 @@ fn visualize_emits_figure_files() {
         .args(["experiment", "check", "--name", "viz", "--no-run"])
         .assert()
         .code(2)
-        .stdout(predicates::str::contains("passed  [tests resolve] tests/solve_test.json"))
+        .stdout(predicates::str::contains(
+            "passed  [tests resolve] tests/solve_test.json",
+        ))
         .stdout(predicates::str::contains("to do   [store] tests/T1.json"));
     let count = std::fs::read_dir(&figures)
         .unwrap()
