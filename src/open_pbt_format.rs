@@ -27,6 +27,36 @@ pub enum Status {
     Unknown,
 }
 
+/// The outcome a trial reported, normalised across the spellings adapters
+/// use in practice (`found_bug`, `FoundBug`, `failed`; `timed_out`,
+/// `TimedOut`, `timeout`; ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    FoundBug,
+    TimedOut,
+    Aborted,
+    Other,
+}
+
+impl Outcome {
+    pub(crate) fn of(status: Option<&str>) -> Self {
+        let Some(status) = status else {
+            return Outcome::Other;
+        };
+        let key: String = status
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match key.as_str() {
+            "foundbug" | "failed" | "fail" => Outcome::FoundBug,
+            "timedout" | "timeout" => Outcome::TimedOut,
+            "aborted" | "error" => Outcome::Aborted,
+            _ => Outcome::Other,
+        }
+    }
+}
+
 impl Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {

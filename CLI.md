@@ -73,6 +73,34 @@ Options:
 
 `--params` may be repeated; values passed here override parameters defined in the test JSON files. The keys `trials` and `timeout` are special-cased: they override the test's top-level `trials` (integer) and `timeout` (seconds) run-loop fields, so e.g. `--params trials=1 --params timeout=5` shortens a run without editing the test file. `--parallel` requires the tested run to be effect-free — effectful runs in parallel are not guaranteed to produce deterministic results.
 
+### `experiment check`
+
+Checks an experiment for the mistakes that make results wrong without
+anything failing loudly.
+
+```text
+Usage: etna experiment check [OPTIONS]
+
+Options:
+  -n, --name <NAME>
+      --tests <TESTS>              # default: every test file
+      --params <KEY=VALUE>         # the --params you run with
+      --no-run                     # only the static checks
+      --max-replays <N>            # default: 3 counterexamples per task
+```
+
+| Check | Looks for |
+|---|---|
+| tests resolve | A test's workload, capability or mutations don't exist, or a step uses a `${param}` that no task or param supplies (it would be passed to the command literally). |
+| store | Aborted trials, trials not yet recorded, mutations no trial ever detected, and found bugs with no counterexample. |
+| base program | A property fails on the unmutated program, so failures under its mutations can't be blamed on them. Runs each property once with no mutations. |
+| cross-check | A recorded counterexample also fails on the unmutated program, so the bug was there before the mutation. Replays it through the workload's `test` capability. |
+
+The last two build and run workloads, into a scratch store; the
+experiment's own store is never written. The command exits 0 when every
+check passed, 2 when only follow-ups are left (`to do`), and 1 when any
+check failed.
+
 ### `experiment show`
 
 Show one experiment by name.
