@@ -330,7 +330,8 @@ fn check_tests_resolve(
             supplied.extend(params.keys().cloned());
             supplied.extend(test.params.iter().flatten().map(|(k, _)| k.clone()));
 
-            // Build and setup steps see only the base params, not task fields.
+            // Build and setup steps see only the base params and the task's
+            // strategy, not the other task fields.
             let mut build_supplied: BTreeSet<String> = [
                 "workload_path".to_string(),
                 "producer_workload_path".to_string(),
@@ -340,18 +341,8 @@ fn check_tests_resolve(
             build_supplied.extend(test.params.iter().flatten().map(|(k, _)| k.clone()));
             let build_used = used_params(&workload.steps.setup)
                 .into_iter()
-                .chain(used_params(&workload.steps.build));
-            for name in build_used
-                .filter(|n| !build_supplied.contains(n))
-                .collect::<BTreeSet<_>>()
-            {
-                problems.push(format!(
-                    "workload '{wl_name}': a build step uses ${{{name}}}, which build steps \
-                     never receive (only workload_path and --params / test params)"
-                ));
-            }
-
-            let used = used_params(steps);
+                .chain(used_params(&workload.steps.build))
+                .collect::<BTreeSet<_>>();
             let tasks: Vec<BTreeSet<String>> = if test.tasks.is_empty() {
                 vec![BTreeSet::new()]
             } else {
@@ -360,6 +351,26 @@ fn check_tests_resolve(
                     .map(|t| task_to_strings(t).into_keys().collect())
                     .collect()
             };
+            for name in build_used.iter().filter(|n| !build_supplied.contains(*n)) {
+                if name == "strategy" {
+                    let missing = tasks.iter().filter(|t| !t.contains(name)).count();
+                    if missing > 0 {
+                        problems.push(format!(
+                            "workload '{wl_name}': a build step uses ${{strategy}}, which \
+                             {missing} of {} task(s) don't supply",
+                            tasks.len()
+                        ));
+                    }
+                    continue;
+                }
+                problems.push(format!(
+                    "workload '{wl_name}': a build step uses ${{{name}}}, which build steps \
+                     never receive (only workload_path, the task's strategy and --params / \
+                     test params)"
+                ));
+            }
+
+            let used = used_params(steps);
             for name in &used {
                 if supplied.contains(name) {
                     continue;

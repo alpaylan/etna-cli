@@ -1346,21 +1346,44 @@ pub(crate) fn build(
     cancel_flag: &Option<Arc<RwLock<bool>>>,
 ) -> anyhow::Result<()> {
     let timeout = build_timeout(params)?;
+    let setup_commands = resolve_build_steps(setup_steps, params, tags, "setup")?;
+    run_setup_commands(build_dir, &setup_commands, params, timeout, cancel_flag)?;
+    let build_commands = resolve_build_steps(build_steps, params, tags, "build")?;
+    run_build_commands(build_dir, &build_commands, timeout, cancel_flag)
+}
+
+/// The commands `steps` (setup or build steps, named by `kind`) resolve to
+/// under `params`: templates expanded and `Match` steps decided.
+fn resolve_build_steps(
+    steps: &[Step],
+    params: &HashMap<String, String>,
+    tags: &HashMap<String, Vec<String>>,
+    kind: &str,
+) -> anyhow::Result<Vec<Command>> {
+    realize_steps(steps, params, tags)
+        .with_context(|| format!("Failed to realize {kind} steps"))?
+        .iter()
+        .map(|step| decide_resolved(step, params, tags))
+        .collect()
+}
+
+fn run_setup_commands(
+    build_dir: &Path,
+    setup_commands: &[Command],
+    params: &HashMap<String, String>,
+    timeout: Duration,
+    cancel_flag: &Option<Arc<RwLock<bool>>>,
+) -> anyhow::Result<()> {
     let rerun_setup = params
         .get("rerun_setup")
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
     tracing::info!("running check commands...");
-    let setup_steps =
-        realize_steps(setup_steps, params, tags).context("Failed to realize setup steps")?;
 
-    for step in setup_steps.iter() {
+    for step in setup_commands {
         tracing::debug!("running setup step: {}", step);
-        // Run the check command
-        let step = decide_resolved(step, params, tags)?;
-        tracing::debug!("step is evaluated to '{step}'");
 
         let marker = if step.once {
-            setup_marker(build_dir, &step)
+            setup_marker(build_dir, step)
         } else {
             None
         };
@@ -1371,7 +1394,7 @@ pub(crate) fn build(
             }
         }
 
-        let (status, stdout, stderr) = run_build_step(&step, build_dir, timeout, cancel_flag)
+        let (status, stdout, stderr) = run_build_step(step, build_dir, timeout, cancel_flag)
             .context("Failed to execute setup command")?;
         if let (Some(marker), true) = (&marker, status.success()) {
             let recorded = marker
@@ -1398,18 +1421,21 @@ pub(crate) fn build(
         }
     }
     tracing::info!("check commands are successfull.");
+    Ok(())
+}
+
+fn run_build_commands(
+    build_dir: &Path,
+    build_commands: &[Command],
+    timeout: Duration,
+    cancel_flag: &Option<Arc<RwLock<bool>>>,
+) -> anyhow::Result<()> {
     tracing::info!("running build commands...");
 
-    let build_steps =
-        realize_steps(build_steps, params, tags).context("Failed to realize build steps")?;
-
-    for step in build_steps.iter() {
-        // Run the build command
+    for step in build_commands {
         tracing::debug!("running build step: {}", step);
-        let step = decide_resolved(step, params, tags)?;
-        tracing::debug!("step is evaluated to '{step}'");
 
-        let (status, stdout, stderr) = run_build_step(&step, build_dir, timeout, cancel_flag)
+        let (status, stdout, stderr) = run_build_step(step, build_dir, timeout, cancel_flag)
             .with_context(|| format!("Failed to execute build command '{}'", step))?;
 
         if !status.success() {
@@ -1427,6 +1453,140 @@ pub(crate) fn build(
     tracing::info!("build commands are successfull.");
 
     Ok(())
+}
+
+const STRATEGY_PARAM: &str = "strategy";
+
+/// Whether any of `steps` uses `${strategy}` or a `Match` on it.
+fn uses_strategy(steps: &[Step]) -> bool {
+    steps.iter().any(|step| {
+        step.placeholders().contains(STRATEGY_PARAM) || step.guards().contains(STRATEGY_PARAM)
+    })
+}
+
+/// The setup and build steps of one workload for one test group.
+///
+/// A group's params have no `strategy`; only its tasks do. So steps that use
+/// `${strategy}`, directly or as a `Match` guard, run before each task
+/// instead of once up front, realized with the group's params and that
+/// task's strategy, and only when they resolve to other commands than the
+/// ones that last ran here. Consecutive tasks needing the same build build
+/// once, and a strategy no task asks for is never built. Setup steps that
+/// don't use the strategy still run once up front; when no step does,
+/// everything runs up front, as it always has.
+struct WorkloadBuild<'a> {
+    dir: &'a Path,
+    steps: &'a Steps,
+    setup_uses_strategy: bool,
+    build_uses_strategy: bool,
+    last: Option<LastBuild>,
+}
+
+/// The commands that last ran before a task, and their error if they
+/// failed, so the tasks after it that need them don't run them again.
+struct LastBuild {
+    setup: Vec<Command>,
+    build: Vec<Command>,
+    error: Option<String>,
+}
+
+impl<'a> WorkloadBuild<'a> {
+    fn new(dir: &'a Path, steps: &'a Steps) -> Self {
+        Self {
+            dir,
+            steps,
+            setup_uses_strategy: uses_strategy(&steps.setup),
+            build_uses_strategy: uses_strategy(&steps.build),
+            last: None,
+        }
+    }
+
+    fn per_task(&self) -> bool {
+        self.setup_uses_strategy || self.build_uses_strategy
+    }
+
+    /// Run the steps that don't depend on the task: all of them unless some
+    /// use the strategy, then the setup steps if they don't.
+    fn before_tasks(
+        &self,
+        params: &HashMap<String, String>,
+        cancel_flag: &Option<Arc<RwLock<bool>>>,
+    ) -> anyhow::Result<()> {
+        let (setup, build_steps): (&[Step], &[Step]) =
+            match (self.setup_uses_strategy, self.build_uses_strategy) {
+                (false, false) => (&self.steps.setup, &self.steps.build),
+                (false, true) => (&self.steps.setup, &[]),
+                (true, _) => return Ok(()),
+            };
+        build(
+            self.dir,
+            setup,
+            build_steps,
+            params,
+            &self.steps.tags,
+            cancel_flag,
+        )
+    }
+
+    /// Run the steps that depend on the strategy for a task with fields
+    /// `task`, unless they resolve to the commands that ran last. With
+    /// strategy-keyed setup steps, the build steps run again after them.
+    fn before_task(
+        &mut self,
+        params: &HashMap<String, String>,
+        task: &HashMap<String, String>,
+        cancel_flag: &Option<Arc<RwLock<bool>>>,
+    ) -> anyhow::Result<()> {
+        if !self.per_task() {
+            return Ok(());
+        }
+        let mut params = params.clone();
+        let strategy = task.get(STRATEGY_PARAM);
+        if let Some(strategy) = strategy {
+            params.insert(STRATEGY_PARAM.to_string(), strategy.clone());
+        }
+        let what = format!(
+            "workload '{}' for strategy '{}'",
+            self.dir.display(),
+            strategy.map_or("<none>", String::as_str)
+        );
+        let tags = &self.steps.tags;
+        let timeout = build_timeout(&params)?;
+        let setup = if self.setup_uses_strategy {
+            resolve_build_steps(&self.steps.setup, &params, tags, "setup")
+                .with_context(|| format!("Failed to resolve the setup steps of {what}"))?
+        } else {
+            vec![]
+        };
+        let build_commands = resolve_build_steps(&self.steps.build, &params, tags, "build")
+            .with_context(|| format!("Failed to resolve the build steps of {what}"))?;
+
+        if let Some(last) = &self.last {
+            if last.setup == setup && last.build == build_commands {
+                tracing::info!("build of {what} is the one that last ran, not rebuilding");
+                return match &last.error {
+                    None => Ok(()),
+                    Some(e) => Err(anyhow::anyhow!(
+                        "{e} (failed for an earlier task, not retried)"
+                    )),
+                };
+            }
+        }
+
+        tracing::info!("building {what}");
+        let outcome = run_setup_commands(self.dir, &setup, &params, timeout, cancel_flag)
+            .and_then(|()| run_build_commands(self.dir, &build_commands, timeout, cancel_flag))
+            .with_context(|| format!("Failed to build {what}"));
+        self.last = match &outcome {
+            Err(e) if is_cancelled(e) => None,
+            _ => Some(LastBuild {
+                setup,
+                build: build_commands,
+                error: outcome.as_ref().err().map(|e| format!("{e:#}")),
+            }),
+        };
+        outcome
+    }
 }
 
 /// Custom languages from the experiment's own marauders configuration, if
@@ -1721,24 +1881,15 @@ pub(crate) fn run_experiment(
             }
         }
 
-        build(
-            &primary_dir,
-            &workload.steps.setup,
-            &workload.steps.build,
-            &base_params,
-            &workload.steps.tags,
-            &cancel_flag,
-        )?;
+        let mut primary_build = WorkloadBuild::new(&primary_dir, &workload.steps);
+        primary_build.before_tasks(&base_params, &cancel_flag)?;
 
-        if let (Some(pw), Some(pp)) = (&producer_workload, &producer_path) {
-            build(
-                &pp.dir,
-                &pw.steps.setup,
-                &pw.steps.build,
-                &base_params,
-                &pw.steps.tags,
-                &cancel_flag,
-            )?;
+        let mut producer_build = match (&producer_workload, &producer_path) {
+            (Some(pw), Some(pp)) => Some(WorkloadBuild::new(&pp.dir, &pw.steps)),
+            _ => None,
+        };
+        if let Some(producer_build) = &producer_build {
+            producer_build.before_tasks(&base_params, &cancel_flag)?;
         }
 
         let experiment_hash = experiment.hash()?;
@@ -1781,6 +1932,49 @@ pub(crate) fn run_experiment(
                     }
                 },
             };
+
+            // Strategy-keyed builds, for a task that still has trials to run.
+            let needs_build = primary_build.per_task()
+                || producer_build.as_ref().is_some_and(WorkloadBuild::per_task);
+            if needs_build {
+                let done = {
+                    let mgr = mgr.lock().unwrap();
+                    task_completed(
+                        &primary_lang,
+                        &primary_wl,
+                        &test.mutations,
+                        &task_strings,
+                        test.timeout,
+                        test.trials,
+                        short_circuit,
+                        test.mode.name(),
+                        producer_target.as_ref(),
+                        &mgr.require_store()?.metrics,
+                    )
+                };
+                let built = if done {
+                    Ok(())
+                } else {
+                    primary_build
+                        .before_task(&base_params, &task_strings, &cancel_flag)
+                        .and_then(|()| match &mut producer_build {
+                            Some(producer_build) => producer_build.before_task(
+                                &base_params,
+                                &task_strings,
+                                &cancel_flag,
+                            ),
+                            None => Ok(()),
+                        })
+                };
+                if let Err(e) = built {
+                    if is_cancelled(&e) {
+                        return Err(e);
+                    }
+                    tracing::error!("Failed to build for task {:?}: {:#}", task_strings, e);
+                    task_failures.push(format!("task {task_strings:?}: {e:#}"));
+                    continue;
+                }
+            }
 
             let run_config = RunConfig {
                 experiment_name: experiment.name.clone(),
@@ -2071,6 +2265,180 @@ mod tests {
 
     fn none_tags() -> HashMap<String, Vec<String>> {
         HashMap::new()
+    }
+
+    /// A step that appends `line` to `log`, then exits with `code`.
+    #[cfg(unix)]
+    fn log_step(log: &Path, line: &str, code: i32) -> Step {
+        Step::Command {
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("echo {line} >> {}; exit {code}", log.display()),
+            ],
+            run_at: None,
+            mitigation: None,
+            env: HashMap::new(),
+            once: false,
+        }
+    }
+
+    #[cfg(unix)]
+    fn log_lines(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Drive `build` as `run_experiment` does for a group whose tasks have
+    /// `strategies`, logging each task to `log` after its build.
+    #[cfg(unix)]
+    fn run_group(
+        build: &mut WorkloadBuild,
+        log: &Path,
+        strategies: &[&str],
+    ) -> Vec<anyhow::Result<()>> {
+        let params = HashMap::new();
+        build.before_tasks(&params, &None).unwrap();
+        strategies
+            .iter()
+            .map(|strategy| {
+                let task = HashMap::from([
+                    ("strategy".to_string(), strategy.to_string()),
+                    ("property".to_string(), "P".to_string()),
+                ]);
+                let built = build.before_task(&params, &task, &None);
+                if built.is_ok() {
+                    let mut file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(log)
+                        .unwrap();
+                    writeln!(file, "task {strategy}").unwrap();
+                }
+                built
+            })
+            .collect()
+    }
+
+    /// Steps whose build is a `Match` on the strategy: tag `a` (strategies
+    /// `a1`, `a2`) builds `build-a`, tag `b` (strategy `b1`) `build-b`.
+    #[cfg(unix)]
+    fn strategy_keyed_steps(log: &Path) -> Steps {
+        Steps {
+            setup: vec![log_step(log, "setup", 0)],
+            build: vec![Step::Match {
+                value: "strategy".into(),
+                options: HashMap::from([
+                    ("a".to_string(), log_step(log, "build-a", 0)),
+                    ("b".to_string(), log_step(log, "build-b", 0)),
+                ]),
+            }],
+            capabilities: HashMap::new(),
+            tags: HashMap::from([
+                ("a".to_string(), vec!["a1".to_string(), "a2".to_string()]),
+                ("b".to_string(), vec!["b1".to_string()]),
+            ]),
+        }
+    }
+
+    /// Steps that don't use the strategy build once, before any task.
+    #[cfg(unix)]
+    #[test]
+    fn build_without_strategy_runs_once_up_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let steps = Steps {
+            setup: vec![log_step(&log, "setup", 0)],
+            build: vec![log_step(&log, "build", 0)],
+            capabilities: HashMap::new(),
+            tags: HashMap::new(),
+        };
+        let mut build = WorkloadBuild::new(dir.path(), &steps);
+        assert!(!build.per_task());
+        for result in run_group(&mut build, &log, &["a1", "b1", "a1"]) {
+            result.unwrap();
+        }
+        assert_eq!(
+            log_lines(&log),
+            ["setup", "build", "task a1", "task b1", "task a1"]
+        );
+    }
+
+    /// A `Match` on the strategy in the build steps builds each tag before
+    /// its tasks, never for a tag no task has, and once for consecutive
+    /// tasks with the same build. Setup steps that don't use the strategy
+    /// still run once, up front.
+    #[cfg(unix)]
+    #[test]
+    fn strategy_keyed_build_runs_before_the_tasks_that_need_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let steps = strategy_keyed_steps(&log);
+        let mut build = WorkloadBuild::new(dir.path(), &steps);
+        assert!(build.per_task());
+        for result in run_group(&mut build, &log, &["a1", "a2", "b1", "a1"]) {
+            result.unwrap();
+        }
+        assert_eq!(
+            log_lines(&log),
+            [
+                "setup", "build-a", "task a1", "task a2", "build-b", "task b1", "build-a",
+                "task a1"
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let steps = strategy_keyed_steps(&log);
+        let mut build = WorkloadBuild::new(dir.path(), &steps);
+        for result in run_group(&mut build, &log, &["a2", "a1"]) {
+            result.unwrap();
+        }
+        assert_eq!(log_lines(&log), ["setup", "build-a", "task a2", "task a1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strategy_keyed_build_rejects_an_unknown_strategy() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let steps = strategy_keyed_steps(&log);
+        let mut build = WorkloadBuild::new(dir.path(), &steps);
+        let results = run_group(&mut build, &log, &["zz", "b1"]);
+        let err = format!("{:#}", results[0].as_ref().unwrap_err());
+        assert!(err.contains("build steps of workload"), "{err}");
+        assert!(err.contains("for strategy 'zz'"), "{err}");
+        assert!(err.contains("no Match option fits guard 'zz'"), "{err}");
+        results[1].as_ref().unwrap();
+        assert_eq!(log_lines(&log), ["setup", "build-b", "task b1"]);
+    }
+
+    /// A failed strategy-keyed build fails the tasks that need it, without
+    /// running again for each, and leaves other strategies' builds alone.
+    #[cfg(unix)]
+    #[test]
+    fn failed_strategy_keyed_build_is_not_retried_for_the_next_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let mut steps = strategy_keyed_steps(&log);
+        steps.build = vec![Step::Match {
+            value: "strategy".into(),
+            options: HashMap::from([
+                ("a".to_string(), log_step(&log, "build-a", 1)),
+                ("b".to_string(), log_step(&log, "build-b", 0)),
+            ]),
+        }];
+        let mut build = WorkloadBuild::new(dir.path(), &steps);
+        let results = run_group(&mut build, &log, &["a1", "a2", "b1"]);
+        assert!(
+            format!("{:#}", results[0].as_ref().unwrap_err()).contains("Failed to build workload")
+        );
+        assert!(format!("{:#}", results[1].as_ref().unwrap_err()).contains("not retried"));
+        results[2].as_ref().unwrap();
+        assert_eq!(log_lines(&log), ["setup", "build-a", "build-b", "task b1"]);
     }
 
     /// Regression: setup and build steps ran with no timeout, so a wedged

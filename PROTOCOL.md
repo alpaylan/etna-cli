@@ -202,6 +202,45 @@ when the workload moves to another commit or the command changes, and
 `--params rerun_setup=1` forces it. Steps without `once` run before every
 test, as before.
 
+### Setup and build steps that depend on the strategy
+
+Setup and build steps see the test's params (`workload_path`, test
+`params`, `--params`) and the task's `strategy`, but no other task field.
+They may use `${strategy}`, or `Match` on it, to build only what a
+strategy needs:
+
+```json
+"build_steps": [
+    { "Match": { "value": "strategy", "options": {
+        "plausible": { "Command": { "command": "lake", "args": ["build"], "run_at": "${workload_path}" } },
+        "basalt": { "Command": { "command": "lake", "args": ["build"], "run_at": "${workload_path}/basalt" } }
+    } } }
+],
+"tags": { "basalt": ["basaltDirect", "basaltBespoke"] }
+```
+
+An option is picked by the strategy's name, or by a tag that lists it.
+
+How often the steps run:
+
+- If neither the setup nor the build steps use the strategy, they run once
+  per test, before its first task.
+- If the build steps use it, the setup steps still run once per test, up
+  front, and the build steps run before a task when they resolve, with
+  that task's strategy, to other commands than the ones that last ran for
+  this workload in the test. Consecutive tasks that need the same build
+  build once, and a build no task needs never runs. Tasks whose trials are
+  all in the store don't build.
+- If the setup steps use it, they are treated the same way, and the build
+  steps run after each time they do.
+
+In cross mode the producer's steps are handled the same way, with the same
+task's strategy. A task whose strategy matches no option, or whose build
+fails, fails without a result, like a failed up-front build, and the tasks
+after it that need the same build fail without running it again. The
+other tasks run. `etna workload build` takes the strategy as
+`--params strategy=NAME`.
+
 ### Test mode inputs and counterexamples
 
 In `test` mode (and for the consumer in `cross` mode) the step receives, as

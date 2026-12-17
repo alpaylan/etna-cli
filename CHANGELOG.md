@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- Setup and build steps may use `${strategy}` and `Match` on it. Such
+  steps run before a task, with its strategy, and only when they resolve
+  to other commands than the ones that last ran, so a strategy no task
+  uses is never built. Workloads whose setup and build steps don't use the
+  strategy build once per test, up front, as before. See PROTOCOL.md.
+
 ## 0.2.0
 
 This release changes several behaviours that earlier versions got wrong

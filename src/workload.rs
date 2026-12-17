@@ -8,6 +8,7 @@ use crate::{property::Property, strategy::Strategy};
 use marauders::Variation;
 
 /// Represents a command that can be executed in the context of a workload.
+#[derive(PartialEq)]
 pub(crate) struct Command {
     /// The command to be executed.
     pub(crate) command: String,
