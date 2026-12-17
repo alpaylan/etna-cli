@@ -419,10 +419,6 @@ pub struct DocOutputs {
     pub tasks_md: String,
 }
 
-/// Fixed framework list: strategies are an experiment-level concern, so the
-/// manifest no longer declares them. Docs always show full ✓ coverage.
-const FRAMEWORKS: [&str; 4] = ["proptest", "quickcheck", "crabcheck", "hegel"];
-
 /// Deterministically render `BUGS.md` and `TASKS.md` from a workload manifest.
 /// Returns `None` when the manifest has no `[[tasks]]` blocks — generator-style
 /// workloads (BST, RBT, STLC) don't carry bug-injection metadata and `doc`
@@ -564,14 +560,25 @@ fn render_bugs_md(manifest: &WorkloadManifest) -> String {
     // Framework Coverage (dedup properties, preserve first-seen order)
     writeln!(buf, "## Framework Coverage").unwrap();
     writeln!(buf).unwrap();
+    // One column per strategy the workload's runner accepts (`etna.toml`'s
+    // `strategies`, required since 0.1.12); every task runs under each.
+    let strategies = &manifest.strategies;
     writeln!(
         buf,
-        "| Property | proptest | quickcheck | crabcheck | hegel |"
+        "| Property |{}",
+        strategies
+            .iter()
+            .map(|s| format!(" {s} |"))
+            .collect::<String>()
     )
     .unwrap();
     writeln!(
         buf,
-        "|----------|---------:|-----------:|----------:|------:|"
+        "|----------|{}",
+        strategies
+            .iter()
+            .map(|s| format!("{}:|", "-".repeat(s.len() + 1)))
+            .collect::<String>()
     )
     .unwrap();
     let mut seen: std::collections::HashSet<&str> = Default::default();
@@ -584,7 +591,7 @@ fn render_bugs_md(manifest: &WorkloadManifest) -> String {
         }
     }
     for p in &props {
-        writeln!(buf, "| `{}` | ✓ | ✓ | ✓ | ✓ |", p).unwrap();
+        writeln!(buf, "| `{}` |{}", p, " ✓ |".repeat(strategies.len())).unwrap();
     }
     writeln!(buf).unwrap();
 
@@ -757,15 +764,15 @@ fn render_tasks_md(manifest: &WorkloadManifest) -> String {
 
     let total_tasks: usize = groups
         .iter()
-        .map(|g| g.mutations.len() * g.tasks.len() * FRAMEWORKS.len())
+        .map(|g| g.mutations.len() * g.tasks.len() * manifest.strategies.len())
         .sum();
     writeln!(buf, "Total tasks: {}", total_tasks).unwrap();
     writeln!(buf).unwrap();
 
     writeln!(buf, "## Task Index").unwrap();
     writeln!(buf).unwrap();
-    writeln!(buf, "| Task | Variant | Framework | Property | Witness |").unwrap();
-    writeln!(buf, "|------|---------|-----------|----------|---------|").unwrap();
+    writeln!(buf, "| Task | Variant | Strategy | Property | Witness |").unwrap();
+    writeln!(buf, "|------|---------|----------|----------|---------|").unwrap();
     let mut id = 1;
     for g in &groups {
         for mutation in &g.mutations {
@@ -775,7 +782,7 @@ fn render_tasks_md(manifest: &WorkloadManifest) -> String {
                     .first()
                     .map(|w| format!("`{}`", witness_name(w)))
                     .unwrap_or_else(|| "—".to_string());
-                for fw in &FRAMEWORKS {
+                for fw in &manifest.strategies {
                     writeln!(
                         buf,
                         "| {:03} | `{}` | {} | `{}` | {} |",
@@ -847,6 +854,32 @@ mod tests {
             }],
             dropped: vec![],
         }
+    }
+
+    #[test]
+    fn docs_use_the_manifest_strategies() {
+        let mut manifest = manifest_with_two_tasks(false, false);
+        manifest.strategies = vec!["bespoke".to_string(), "basaltDirect".to_string()];
+        let docs = generate_docs(&manifest).unwrap();
+        for s in ["bespoke", "basaltDirect"] {
+            assert!(
+                docs.tasks_md.contains(&format!("| {s} |")),
+                "TASKS.md lacks {s}"
+            );
+            assert!(
+                docs.bugs_md.contains(&format!(" {s} |")),
+                "BUGS.md lacks {s}"
+            );
+        }
+        for fw in ["proptest", "quickcheck", "crabcheck", "hegel"] {
+            assert!(
+                !docs.tasks_md.contains(fw),
+                "TASKS.md names undeclared {fw}"
+            );
+            assert!(!docs.bugs_md.contains(fw), "BUGS.md names undeclared {fw}");
+        }
+        // 1 group x 1 mutation x 2 tasks x 2 strategies
+        assert!(docs.tasks_md.contains("Total tasks: 4"));
     }
 
     #[test]

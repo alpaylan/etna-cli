@@ -16,9 +16,9 @@ Total mutations: 1
 
 ## Framework Coverage
 
-| Property | proptest | quickcheck | crabcheck | hegel |
-|----------|---------:|-----------:|----------:|------:|
-| `Matches` | ✓ | ✓ | ✓ | ✓ |
+| Property | proptest |
+|----------|---------:|
+| `Matches` | ✓ |
 
 ## Bug Details
 
