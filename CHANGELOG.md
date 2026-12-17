@@ -44,6 +44,10 @@ check first are under **Behaviour changes**.
   code before the mutation. Exits 0, 2 or 1.
 - `etna experiment run --crosscheck`: replays found bugs on the unmutated
   program after the run and records the verdicts.
+- `test` mode hands a workload its inputs as the same `(s1 s2 ...)`
+  s-expression list as cross mode (0.1.x wrote a JSON array), so a
+  workload's cross-mode consumer can serve as its `test` capability, which
+  is what cross-checking replays through.
 - `etna experiment visualize --stat partial`: the censored median for
   partly solved groups, plus `solved` and `trials` columns in the raw CSV.
 - `${seed}` in steps: a reproducible per-trial seed, recorded in the
