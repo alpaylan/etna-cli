@@ -1638,8 +1638,17 @@ pub(crate) fn run_experiment(
                 InputSource::Inline(items) => {
                     let mut tf = tempfile::NamedTempFile::new()
                         .context("Failed to create inputs tempfile")?;
-                    let body = serde_json::to_string(items)
-                        .context("Failed to serialize inline inputs")?;
+                    // The same `(s1 s2 ...)` list cross mode hands its
+                    // consumer, so one reader serves both: a workload's
+                    // cross-mode consumer is its `test` capability.
+                    let body = format!(
+                        "({})",
+                        items
+                            .iter()
+                            .map(|i| sexp_item(i))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
                     tf.write_all(body.as_bytes())
                         .context("Failed to write inputs tempfile")?;
                     base_params.insert("inputs".to_string(), tf.path().display().to_string());

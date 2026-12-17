@@ -201,3 +201,16 @@ directory, its checked-out commit and the command. So the step runs again
 when the workload moves to another commit or the command changes, and
 `--params rerun_setup=1` forces it. Steps without `once` run before every
 test, as before.
+
+### Test mode inputs and counterexamples
+
+In `test` mode (and for the consumer in `cross` mode) the step receives, as
+`${inputs}`, the path of a file holding the inputs as one s-expression list,
+`(s1 s2 ...)`. Each element is one input in the workload's own textual
+format, e.g. `((T E 2 1 E) 0 2 0)` for a BST case. An input that isn't a
+single s-expression is passed as a string literal. The step runs the
+property over the inputs and prints a result line, like `solve` does.
+
+For `experiment check` and `run --crosscheck` to replay found bugs, a
+`solve` step's `counterexample` must be in that same format, so the `test`
+step can read it back.
