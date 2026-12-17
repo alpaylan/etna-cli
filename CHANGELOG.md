@@ -35,6 +35,10 @@
   are skipped. The `<name>_<sha>_<n>` variant-name rule applies only to
   groups mined from a project's history (with a `source`), so hand-written
   mutants such as `insert_1` keep their names.
+- A `FileLock` releases its lock when it is dropped. It used to stay held
+  until every copy of its descriptor was closed, so a child process forked
+  by any thread at that moment (a workload step, say) kept the lock until
+  it exec'd, and a lock that should have been free could look taken.
 
 ## 0.2.0
 
