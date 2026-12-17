@@ -290,6 +290,9 @@ pub(crate) struct Args {
     command: Command,
 }
 
+// clap's derive builds every variant's parser in one function; newer clippy
+// flags its unoptimized stack frame. It runs once, at startup.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 #[derive(Debug, Subcommand)]
 enum ExperimentCommand {
     #[clap(name = "new", about = "Create a new experiment")]
