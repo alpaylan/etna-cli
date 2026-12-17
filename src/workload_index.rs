@@ -149,6 +149,61 @@ impl WorkloadIndex {
     pub fn resolve(&self, name: &str) -> Option<&WorkloadEntry> {
         self.entries.iter().find(|e| e.name == name)
     }
+
+    /// Catalog names close to `query`, best first: case-insensitive equal,
+    /// then names containing it or contained in it (`bst` finds
+    /// `bst-haskell`), then names within a small edit distance (typos), and
+    /// names with the same words in another order (`haskell-bst`).
+    pub fn suggest(&self, query: &str, limit: usize) -> Vec<&str> {
+        let q = query.to_lowercase();
+        let words = |s: &str| {
+            let mut w: Vec<String> = s
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect();
+            w.sort();
+            w
+        };
+        let qwords = words(&q);
+        let mut scored: Vec<(usize, usize, &str)> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let n = e.name.to_lowercase();
+                let d = edit_distance(&q, &n);
+                let rank = if n == q {
+                    0
+                } else if words(&n) == qwords {
+                    1
+                } else if n.contains(&q) || q.contains(&n) {
+                    2
+                } else if d <= 2.max(q.len() / 4) {
+                    3
+                } else {
+                    return None;
+                };
+                Some((rank, d, e.name.as_str()))
+            })
+            .collect();
+        scored.sort();
+        scored.into_iter().take(limit).map(|(_, _, n)| n).collect()
+    }
+}
+
+/// Levenshtein distance over chars.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != *cb);
+            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 fn cache_path() -> Option<std::path::PathBuf> {
@@ -227,6 +282,20 @@ mod tests {
         let entry = idx.resolve("bst-rust").expect("bst-rust should resolve");
         assert_eq!(entry.language, "Rust");
         assert!(entry.url.contains("etna-rust-bst"));
+    }
+
+    #[test]
+    fn suggest_finds_typos_reorderings_and_prefixes() {
+        let idx = WorkloadIndex::bundled().unwrap();
+        assert_eq!(idx.suggest("bst-haskel", 3).first(), Some(&"bst-haskell"));
+        assert_eq!(idx.suggest("haskell-bst", 3).first(), Some(&"bst-haskell"));
+        assert_eq!(idx.suggest("BST-Rust", 3).first(), Some(&"bst-rust"));
+        let bst = idx.suggest("bst", 20);
+        assert!(
+            bst.contains(&"bst-haskell") && bst.contains(&"bst-rust"),
+            "{bst:?}"
+        );
+        assert!(idx.suggest("zzzzzzzzzz", 5).is_empty());
     }
 
     #[test]

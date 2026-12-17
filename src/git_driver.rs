@@ -281,6 +281,12 @@ fn clone_impl(
     }
     let named = reference.filter(|r| is_named_ref(url, r));
     let mut args: Vec<&std::ffi::OsStr> = vec!["clone".as_ref()];
+    // A partial clone: full history (so any ref can be checked out later),
+    // file contents fetched only for what is checked out. Local clones copy
+    // objects directly and don't support filters.
+    if !is_local_git_url(url) {
+        args.push("--filter=blob:none".as_ref());
+    }
     if recursive {
         args.push("--recurse-submodules".as_ref());
     }
@@ -378,6 +384,21 @@ pub(crate) fn git_submodule_add(
     }
 
     let added_path = repo.join(path_in_repo);
+
+    // When `path_in_repo` already held a clone, `submodule add` adopts it in
+    // place, git directory and all; move that under the superproject's
+    // `.git/modules` like any other submodule. A no-op otherwise.
+    run_git(
+        &[
+            "-C".as_ref(),
+            repo.as_os_str(),
+            "submodule".as_ref(),
+            "absorbgitdirs".as_ref(),
+            "--".as_ref(),
+            path_in_repo.as_os_str(),
+        ],
+        &format!("git -C {} submodule absorbgitdirs", repo.display()),
+    )?;
 
     // A commit (not a branch or tag) can't go through `--branch`: check it
     // out in the new submodule and stage the gitlink at that commit.

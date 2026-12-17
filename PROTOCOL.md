@@ -186,3 +186,18 @@ changing `N` gives a fresh set. The seed is recorded in the trial's metric as
 Steps that don't use `${seed}` are unaffected, and their metrics have no
 `seed`, because ETNA can't vouch for a seed the framework never received.
 Adapters opt in by passing `${seed}` to their framework's seed option.
+
+### Setup steps that run once
+
+A setup step with `"once": true` runs the first time a run needs it and is
+skipped afterwards:
+
+```json
+{ "Command": { "command": "opam", "args": ["install", "--deps-only", "."], "once": true } }
+```
+
+ETNA records the run under `$ETNA_HOME/setup-done/`, keyed by the workload
+directory, its checked-out commit and the command. So the step runs again
+when the workload moves to another commit or the command changes, and
+`--params rerun_setup=1` forces it. Steps without `once` run before every
+test, as before.

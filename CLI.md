@@ -273,21 +273,60 @@ etna workload --help
 ### `workload add`
 
 ```text
-Usage: etna workload add [OPTIONS] <LANGUAGE> <WORKLOAD>
+Usage: etna workload add [OPTIONS] <SPEC>
+
+Arguments:
+  <SPEC>  Catalog name (e.g. bst-haskell) or git URL of the workload repo
+
+Options:
+  -e, --experiment <EXPERIMENT>
+      --ref <REF>                  # branch, tag or commit SHA
+```
+
+The workload is cloned once and registered as a git submodule of the
+experiment under `workloads/<name>`. Network clones are partial: full
+history, so any ref can be checked out later, but file contents only for
+what's checked out. A test file is seeded at `tests/<name>.json` from the
+manifest's `[[tasks]]`. An unknown catalog name lists the closest matches
+(typos, word order, prefixes).
+
+### `workload remove`
+
+```text
+Usage: etna workload remove [OPTIONS] <WORKLOAD>
 
 Options:
   -e, --experiment <EXPERIMENT>
 ```
 
-If `docs/workloads/<workload>.json` exists, ETNA auto-generates a test file at `tests/<workload>-<language>.json` (lowercased).
+### `workload build`
 
-### `workload remove`
+Runs the workload's setup and build steps, as a run does before its trials.
 
 ```text
-Usage: etna workload remove [OPTIONS] <LANGUAGE> <WORKLOAD>
+Usage: etna workload build [OPTIONS] <WORKLOAD>
 
 Options:
   -e, --experiment <EXPERIMENT>
+      --params <KEY=VALUE>
+```
+
+### `workload test`
+
+A smoke test: runs each task the workload's `etna.toml` declares once, in
+solve mode, on the unmutated program (or under `--mutation`, only the tasks
+declared for it), and prints what each reported. It uses a scratch store;
+the experiment's results are not touched. Exits non-zero if a task didn't
+run cleanly.
+
+```text
+Usage: etna workload test [OPTIONS] <WORKLOAD>
+
+Options:
+  -e, --experiment <EXPERIMENT>
+      --mutation <VARIANT>         # repeatable
+      --timeout <SECONDS>          # default: 10
+      --params <KEY=VALUE>
 ```
 
 ### `workload list`

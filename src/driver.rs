@@ -95,6 +95,26 @@ fn run_trial_command(
     Ok(output)
 }
 
+/// Where a `once` setup step records that it ran: under
+/// `$ETNA_HOME/setup-done/`, keyed by the workload directory, its checked-out
+/// commit and the command itself. So it runs again after the workload moves
+/// to another commit, or the command changes, and `--params rerun_setup=1`
+/// forces it. `None` when there's no etna home to write to.
+fn setup_marker(build_dir: &Path, step: &Command) -> Option<PathBuf> {
+    let home = crate::config::EtnaConfig::get_etna_dir().ok()?;
+    let dir = build_dir
+        .canonicalize()
+        .unwrap_or_else(|_| build_dir.to_path_buf());
+    let commit = crate::git_driver::source_state(&dir)
+        .map(|(c, _)| c)
+        .unwrap_or_default();
+    let key = format!("{}\0{commit}\0{step}", dir.display());
+    Some(
+        home.join("setup-done")
+            .join(format!("{:016x}", crate::fs_util::fnv1a64(key.as_bytes()))),
+    )
+}
+
 /// Default cap on a single setup or build step, in seconds. Override with
 /// `--params build_timeout=SECONDS`; `0` means no limit.
 const DEFAULT_BUILD_TIMEOUT_SECS: f64 = 2.0 * 60.0 * 60.0;
@@ -494,6 +514,7 @@ fn decide_resolved(
         run_at: command.run_at.clone(),
         mitigation: None,
         env: command.env.clone(),
+        once: false,
     }
     .placeholders();
     if !unresolved.is_empty() {
@@ -1325,6 +1346,9 @@ pub(crate) fn build(
     cancel_flag: &Option<Arc<RwLock<bool>>>,
 ) -> anyhow::Result<()> {
     let timeout = build_timeout(params)?;
+    let rerun_setup = params
+        .get("rerun_setup")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
     tracing::info!("running check commands...");
     let setup_steps =
         realize_steps(setup_steps, params, tags).context("Failed to realize setup steps")?;
@@ -1335,8 +1359,30 @@ pub(crate) fn build(
         let step = decide_resolved(step, params, tags)?;
         tracing::debug!("step is evaluated to '{step}'");
 
+        let marker = if step.once {
+            setup_marker(build_dir, &step)
+        } else {
+            None
+        };
+        if let Some(marker) = &marker {
+            if marker.exists() && !rerun_setup {
+                tracing::info!("[✓] '{}' already ran for this checkout (once)", step);
+                continue;
+            }
+        }
+
         let (status, stdout, stderr) = run_build_step(&step, build_dir, timeout, cancel_flag)
             .context("Failed to execute setup command")?;
+        if let (Some(marker), true) = (&marker, status.success()) {
+            let recorded = marker
+                .parent()
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .and_then(|_| std::fs::write(marker, step.to_string()));
+            if let Err(e) = recorded {
+                tracing::warn!("could not record that '{step}' ran: {e}");
+            }
+        }
 
         if !status.success() {
             tracing::info!("[✗] '{}' failed", step);
@@ -1916,6 +1962,7 @@ mod tests {
             run_at: None,
             mitigation: None,
             env: HashMap::new(),
+            once: false,
         };
         let tags = HashMap::new();
         let partial = HashMap::from([("property".to_string(), "p".to_string())]);
@@ -1963,6 +2010,61 @@ mod tests {
         assert!(build_timeout(&p("soon")).is_err());
     }
 
+    /// #21: a setup step marked `once` runs the first time only, until the
+    /// command changes or `rerun_setup` asks for it again.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn once_setup_steps_run_once() {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ETNA_HOME", home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("count");
+        let step = Step::Command {
+            command: "sh".into(),
+            args: vec!["-c".into(), format!("echo x >> {}", counter.display())],
+            run_at: None,
+            mitigation: None,
+            env: HashMap::new(),
+            once: true,
+        };
+        let runs = || {
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let none = HashMap::new();
+        for _ in 0..3 {
+            build(
+                dir.path(),
+                std::slice::from_ref(&step),
+                &[],
+                &none,
+                &none_tags(),
+                &None,
+            )
+            .unwrap();
+        }
+        assert_eq!(runs(), 1);
+        let rerun = HashMap::from([("rerun_setup".to_string(), "1".to_string())]);
+        build(
+            dir.path(),
+            std::slice::from_ref(&step),
+            &[],
+            &rerun,
+            &none_tags(),
+            &None,
+        )
+        .unwrap();
+        assert_eq!(runs(), 2);
+        std::env::remove_var("ETNA_HOME");
+    }
+
+    fn none_tags() -> HashMap<String, Vec<String>> {
+        HashMap::new()
+    }
+
     /// Regression: setup and build steps ran with no timeout, so a wedged
     /// build hung the whole experiment.
     #[cfg(unix)]
@@ -1975,6 +2077,7 @@ mod tests {
             run_at: None,
             mitigation: None,
             env: HashMap::new(),
+            once: false,
         };
         let params = HashMap::from([("build_timeout".to_string(), "0.2".to_string())]);
         let start = Instant::now();

@@ -274,6 +274,12 @@ pub(crate) fn run() -> anyhow::Result<()> {
             WorkloadCommand::Update {} => commands::workload::update_index::invoke(),
             WorkloadCommand::Doc { dir } => commands::workload::doc::invoke(dir),
             WorkloadCommand::Check { dir } => commands::workload::check::invoke(dir),
+            WorkloadCommand::Build { experiment: _, workload, params } => {
+                commands::workload::build::invoke(experiment.unwrap(), workload, params)
+            }
+            WorkloadCommand::Test { experiment: _, workload, mutations, timeout, params } => {
+                commands::workload::test::invoke(experiment.unwrap(), workload, mutations, timeout, params)
+            }
             WorkloadCommand::Site { out, catalog } => commands::workload::site::invoke(out, catalog),
         },
         Command::Config(cl) => match cl {
@@ -613,6 +619,42 @@ enum WorkloadCommand {
         #[clap(long = "ref")]
         reference: Option<String>,
     },
+    #[clap(
+        name = "build",
+        about = "Run a workload's setup and build steps, as a run would before its trials"
+    )]
+    Build {
+        /// Name of the experiment
+        /// [default: current directory]
+        #[clap(short, long, default_value = None)]
+        experiment: Option<String>,
+        /// Name of the workload (as declared in its etna.toml)
+        workload: String,
+        /// Parameters for the steps, in key=value format
+        #[clap(long, value_parser = parse_key_value)]
+        params: Vec<(String, String)>,
+    },
+    #[clap(
+        name = "test",
+        about = "Smoke-test a workload: run each of its tasks once (unmutated, or under --mutation) and print the results, without touching the experiment's store"
+    )]
+    Test {
+        /// Name of the experiment
+        /// [default: current directory]
+        #[clap(short, long, default_value = None)]
+        experiment: Option<String>,
+        /// Name of the workload (as declared in its etna.toml)
+        workload: String,
+        /// Apply these mutations (and test only the tasks declared for them)
+        #[clap(long = "mutation")]
+        mutations: Vec<String>,
+        /// Per-task timeout in seconds
+        #[clap(long, default_value_t = 10.0)]
+        timeout: f64,
+        /// Parameters for the steps, in key=value format
+        #[clap(long, value_parser = parse_key_value)]
+        params: Vec<(String, String)>,
+    },
     #[clap(name = "remove", about = "Remove a workload from the experiment")]
     RemoveWorkload {
         /// Name of the experiment
@@ -826,6 +868,8 @@ impl Command {
             Command::Workload(wl) => match wl {
                 WorkloadCommand::AddWorkload { experiment, .. } => experiment.as_ref(),
                 WorkloadCommand::RemoveWorkload { experiment, .. } => experiment.as_ref(),
+                WorkloadCommand::Build { experiment, .. } => experiment.as_ref(),
+                WorkloadCommand::Test { experiment, .. } => experiment.as_ref(),
                 WorkloadCommand::ListWorkloads { experiment, .. } => experiment.as_ref(),
                 WorkloadCommand::Update {} => None,
                 WorkloadCommand::Doc { .. } => None,
@@ -857,6 +901,8 @@ impl Command {
             Command::Workload(wl) => match wl {
                 WorkloadCommand::AddWorkload { .. } => true,
                 WorkloadCommand::RemoveWorkload { .. } => true,
+                WorkloadCommand::Build { .. } => true,
+                WorkloadCommand::Test { .. } => true,
                 WorkloadCommand::ListWorkloads { .. } => true,
                 WorkloadCommand::Update {} => false,
                 WorkloadCommand::Doc { .. } => false,
