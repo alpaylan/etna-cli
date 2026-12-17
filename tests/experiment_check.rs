@@ -67,8 +67,6 @@ fn checklist_catches_preexisting_bugs_aborts_and_unresolved_params() {
     let t1 = fx.plant_workload_repo("T1");
     wl_svc::add_workload(&mgr, &meta, t1.to_str().unwrap(), None).unwrap();
     std::fs::write(exp.join("workloads/T1/example.st"), SOURCE_WITH_MUTATION).unwrap();
-    // marauders reads custom languages from the workload's own config.
-    TestEtna::plant_marauder_config(&exp.join("workloads/T1"));
 
     std::fs::write(
         exp.join("tests/mut.json"),

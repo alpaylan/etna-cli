@@ -168,15 +168,16 @@ Options:
       --stat <STAT>                # default: all      | all | partial
 ```
 
-`--stat` decides how each group's trials become one value:
+`--stat` decides how each group's trials become one value. A trial is
+*solved* when it found the bug; on the unmutated program, where there is no
+bug, when it finished in time.
 
-- `all` (default): the mean over the group, which requires every trial to
-  finish. A single timeout makes the group NaN, so compared groups always
-  cover the same trials.
+- `all` (default): the mean over the group, NaN unless every trial is
+  solved. A timeout, or a mutant trial that finished without finding the
+  bug, makes the group NaN, so compared groups always cover the same trials.
 - `partial`: the median, reported when more than half of the group's trials
-  found the bug. Trials that didn't (timed out, or finished without finding
-  it) count as slower than every trial that did. That makes the median exact
-  despite the timeouts.
+  are solved. Unsolved trials count as slower than every solved one, which
+  makes the median exact despite them.
 
 Under both, an aborted trial (a harness error) makes its group NaN. The raw
 CSV (`figures/<figure>_raw.csv`) ends with `solved` and `trials` columns, so

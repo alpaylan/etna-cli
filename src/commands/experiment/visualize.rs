@@ -173,25 +173,47 @@ fn outcome(m: &Metric) -> Outcome {
     Outcome::of(m.data.get("status").and_then(Value::as_str))
 }
 
+/// Whether a trial produced a measurement rather than a lower bound.
+///
+/// On a mutated program the measurement is the time to find the bug, so
+/// only a trial that found it counts; one that finished without finding it
+/// (`passed`, `gave_up`) is as censored as one that timed out. On the
+/// unmutated program there is no bug to find, and a trial that finished in
+/// time is the measurement (of the run itself).
+fn is_solved(m: &Metric) -> bool {
+    let mutated = m
+        .data
+        .get("mutations")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    match outcome(m) {
+        Outcome::FoundBug => true,
+        Outcome::TimedOut | Outcome::Aborted => false,
+        Outcome::Other => !mutated,
+    }
+}
+
 /// Aggregate one group of trial metrics with `stat`.
 ///
 /// An aborted trial is a harness error, not a measurement, so it makes the
 /// group NaN under either statistic.
 ///
-/// `All` keeps the historical behaviour: any timeout gives NaN, otherwise
-/// the mean of every trial.
+/// `All` is the mean over the group, NaN unless every trial is solved (see
+/// [`is_solved`]): a timeout, or on a mutated program a trial that finished
+/// without finding the bug, would otherwise be averaged in as if it had.
 ///
-/// `Partial` counts only trials that found the bug as solved. Every other trial
-/// (timed out, or finished without finding the bug) is right-censored: its
-/// true time-to-failure exceeds anything observed. Ranking those last, the
+/// `Partial` treats every unsolved trial as right-censored: its true
+/// time-to-failure exceeds anything observed. Ranking those last, the
 /// median is exact as long as more than half the trials are solved, because
 /// the middle rank(s) then all fall on solved trials. With fewer, it is NaN.
 pub(crate) fn summarize_group(group: &[&Metric], stat: Stat) -> anyhow::Result<GroupSummary> {
     let nan = (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     let trials = group.len();
-    let count = |o| group.iter().filter(|m| outcome(m) == o).count();
-    let aborted = count(Outcome::Aborted);
-    let solved = count(Outcome::FoundBug);
+    let aborted = group
+        .iter()
+        .filter(|m| outcome(m) == Outcome::Aborted)
+        .count();
+    let solved = group.iter().filter(|m| is_solved(m)).count();
     let summary = |values| GroupSummary {
         values,
         solved,
@@ -205,7 +227,7 @@ pub(crate) fn summarize_group(group: &[&Metric], stat: Stat) -> anyhow::Result<G
 
     match stat {
         Stat::All => {
-            if count(Outcome::TimedOut) > 0 {
+            if solved < trials {
                 return Ok(summary(nan));
             }
             let sums = sum_metrics(group.iter().copied())?;
@@ -216,11 +238,8 @@ pub(crate) fn summarize_group(group: &[&Metric], stat: Stat) -> anyhow::Result<G
             if solved * 2 <= trials {
                 return Ok(summary(nan));
             }
-            let solved_metrics: Vec<&Metric> = group
-                .iter()
-                .copied()
-                .filter(|m| outcome(m) == Outcome::FoundBug)
-                .collect();
+            let solved_metrics: Vec<&Metric> =
+                group.iter().copied().filter(|m| is_solved(m)).collect();
             let mut fields: [Vec<f64>; 4] = Default::default();
             for m in &solved_metrics {
                 let (d, t, s, time) = sum_metrics(std::iter::once(*m))?;
@@ -1382,11 +1401,38 @@ mod tests {
         }
     }
 
+    /// A trial on a mutated program.
     fn trial(status: &str, time: &str, tests: f64) -> Metric {
         let mut m = metric(0.0, tests, 0.0, time);
         m.data.insert("status".into(), status.into());
         m.data.insert("timeout".into(), 60.0.into());
+        m.data
+            .insert("mutations".into(), serde_json::json!(["m_1"]));
         m
+    }
+
+    /// Regression: on a mutated program, a trial that finished without
+    /// finding the bug (`passed`) was averaged in as if it had found it.
+    #[test]
+    fn all_is_nan_when_a_mutant_trial_missed_the_bug() {
+        let group = [trial("found_bug", "1s", 10.0), trial("passed", "5s", 500.0)];
+        let s = summarize(&group, Stat::All);
+        assert!(s.values.3.is_nan(), "{s:?}");
+        assert_eq!((s.solved, s.trials), (1, 2));
+    }
+
+    /// On the unmutated program there is no bug to find: finished trials are
+    /// the measurement.
+    #[test]
+    fn unmutated_runs_that_finish_are_measurements() {
+        let mut a = trial("passed", "1s", 10.0);
+        let mut b = trial("passed", "3s", 30.0);
+        for m in [&mut a, &mut b] {
+            m.data.insert("mutations".into(), serde_json::json!([]));
+        }
+        let s = summarize(&[a, b], Stat::All);
+        assert_eq!(s.values.3, 2.0);
+        assert_eq!((s.solved, s.trials), (2, 2));
     }
 
     fn summarize(trials: &[Metric], stat: Stat) -> GroupSummary {
