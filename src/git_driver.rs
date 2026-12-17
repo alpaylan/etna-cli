@@ -581,14 +581,18 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn submodule_add_pins_a_commit_sha() {
         let (up, first, _) = upstream();
         let outer = tempfile::tempdir().unwrap();
         git(outer.path(), &["init", "-q"]);
-        // The submodule clone runs in a child git; allow file:// for it.
-        std::env::set_var("GIT_CONFIG_COUNT", "1");
-        std::env::set_var("GIT_CONFIG_KEY_0", "protocol.file.allow");
-        std::env::set_var("GIT_CONFIG_VALUE_0", "always");
+        // The submodule clone runs in a child git; allow file:// for it, for
+        // this test only.
+        let _env = crate::fs_util::EnvGuard::set(&[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "protocol.file.allow"),
+            ("GIT_CONFIG_VALUE_0", "always"),
+        ]);
         git_submodule_add(
             outer.path(),
             up.path().to_str().unwrap(),

@@ -934,18 +934,27 @@ fn check_crosscheck(
             "no recorded counterexamples to cross-check",
         );
     }
+    // A workload without a `test` capability: one line for the workload,
+    // not one per task.
+    let mut unreplayable: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for group in groups.iter().filter(|g| g.replays.is_none()) {
+        let e = unreplayable.entry(group.workload.as_str()).or_default();
+        e.0 += group.found;
+        e.1 += 1;
+    }
+    for (workload, (found, tasks)) in &unreplayable {
+        report.push(
+            Verdict::Todo,
+            CROSSCHECK,
+            format!(
+                "{workload}: no `test` capability, so its {found} counterexample(s) across \
+                 {tasks} task(s) can't be replayed on the unmutated program"
+            ),
+        );
+    }
     for group in &groups {
         let what = group.describe();
         let Some(replays) = &group.replays else {
-            report.push(
-                Verdict::Todo,
-                CROSSCHECK,
-                format!(
-                    "{what}: workload has no `test` capability, so its {} counterexample(s) \
-                     can't be replayed",
-                    group.found
-                ),
-            );
             continue;
         };
         let mut confirmed = 0;
