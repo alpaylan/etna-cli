@@ -481,3 +481,65 @@ fn registry_updates_from_two_managers_are_both_kept() {
     assert!(reloaded.get_experiment("from_a").is_some());
     assert!(reloaded.get_experiment("from_b").is_some());
 }
+
+/// Seeds: a step that uses `${seed}` gets a per-trial seed, recorded in the
+/// metric; reruns reproduce it, and `--params seed=N` changes the family.
+#[test]
+#[serial]
+fn steps_that_use_seed_get_a_reproducible_per_trial_seed() {
+    let (fx, exp) = fresh("exp_seed");
+    {
+        let mgr = Manager::load().expect("Manager::load");
+        let meta = mgr.get_experiment(&exp_name(&exp)).unwrap();
+        let t1 = fx.plant_workload_repo("T1");
+        wl_svc::add_workload(&mgr, &meta, t1.to_str().unwrap(), None).expect("add_workload");
+        exp_svc::create_test(&mgr, &meta, "t", "T1", 3, 10.0, Mode::Solve, vec![])
+            .expect("create_test");
+    }
+    // Make the fixture's solve step pass the seed (the harness ignores it).
+    let steps_path = exp.join("workloads/T1/steps.json");
+    let steps = std::fs::read_to_string(&steps_path).unwrap().replacen(
+        r#""args": ["solve", "--property", "${property}"]"#,
+        r#""args": ["solve", "--property", "${property}", "--seed", "${seed}"]"#,
+        1,
+    );
+    assert!(steps.contains("${seed}"));
+    std::fs::write(&steps_path, steps).unwrap();
+
+    let run = |params: Vec<(String, String)>| {
+        std::fs::write(exp.join("store.jsonl"), "").unwrap();
+        exp_svc::run_experiment(
+            Manager::load().expect("Manager::load"),
+            RunExperimentOptions {
+                experiment_name: exp_name(&exp),
+                tests: vec!["t".into()],
+                short_circuit: false,
+                parallel: false,
+                params,
+            },
+            None,
+        )
+        .expect("run_experiment");
+        let mut seeds: Vec<(u64, u64)> = std::fs::read_to_string(exp.join("store.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let m: serde_json::Value = serde_json::from_str(l).unwrap();
+                (
+                    m["data"]["trial"].as_u64().unwrap(),
+                    m["data"]["seed"].as_u64().expect("metric has a seed"),
+                )
+            })
+            .collect();
+        seeds.sort();
+        seeds
+    };
+
+    let first = run(vec![]);
+    assert_eq!(first.len(), 3);
+    let distinct: std::collections::HashSet<_> = first.iter().map(|(_, s)| s).collect();
+    assert_eq!(distinct.len(), 3, "trials share a seed: {first:?}");
+    assert_eq!(run(vec![]), first, "a rerun must reproduce the seeds");
+    assert_ne!(run(vec![("seed".into(), "7".into())]), first);
+}

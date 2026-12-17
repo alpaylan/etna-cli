@@ -62,7 +62,8 @@ pub(crate) struct RunConfig {
     pub(crate) timeout: f64,
     pub(crate) short_circuit: bool,
     pub(crate) parallel: bool,
-    #[allow(dead_code)]
+    /// Base seed from `--params seed=N` (or the test's params); each trial's
+    /// seed is derived from it. See [`trial_seed`].
     pub(crate) seed: Option<u64>,
     pub(crate) mode: Mode,
     /// For Cross mode only: producer target + its on-disk path. None for other modes.
@@ -505,6 +506,31 @@ fn build_context(run_config: &RunConfig, trial: usize) -> Object {
     ctx
 }
 
+const SEED_PLACEHOLDER: &str = "${seed}";
+
+/// The seed for one trial: a deterministic function of the base seed
+/// (`--params seed=N`, default 0) and everything that identifies the trial,
+/// so rerunning a trial reproduces its seed, while different trials, tasks
+/// and mutations get different ones. Kept below 2^31 so every framework can
+/// take it as a non-negative 32-bit integer.
+pub(crate) fn trial_seed(run_config: &RunConfig, trial: usize) -> u32 {
+    let mut mutations = run_config.mutations.clone();
+    mutations.sort();
+    let mut task: Vec<_> = run_config.task.iter().collect();
+    task.sort();
+    let key = format!(
+        "{}\0{}\0{}\0{:?}\0{:?}\0{}\0{}",
+        run_config.seed.unwrap_or(0),
+        run_config.language,
+        run_config.workload,
+        mutations,
+        task,
+        run_config.mode.name(),
+        trial
+    );
+    (crate::fs_util::fnv1a64(key.as_bytes()) >> 33) as u32
+}
+
 /// Dispatch a single trial step to the appropriate per-mode runner.
 fn dispatch_step(
     mgr: Arc<Mutex<Manager>>,
@@ -514,10 +540,25 @@ fn dispatch_step(
     tags: &HashMap<String, Vec<String>>,
     trial: usize,
 ) -> anyhow::Result<Status> {
+    // A step that asks for `${seed}` gets this trial's seed, and the metric
+    // records it, so the trial can be rerun exactly. Steps that don't ask
+    // are left alone: recording a seed the framework never saw would claim a
+    // reproducibility the run doesn't have.
+    let mut context = build_context(run_config, trial);
+    let seeded;
+    let step = if step.contains(SEED_PLACEHOLDER) {
+        let seed = trial_seed(run_config, trial);
+        let mut s = step.clone();
+        s.replace(SEED_PLACEHOLDER, &seed.to_string());
+        context.insert("seed".to_owned(), Value::from(seed));
+        seeded = s;
+        &seeded
+    } else {
+        step
+    };
+
     let realized = step.decide(params, tags)?;
     tracing::trace!("step '{step}' is evaluated to '{realized}' with params: {params:?}");
-
-    let context = build_context(run_config, trial);
 
     let cmd = std::process::Command::from(&realized);
     match &run_config.mode {
@@ -1505,6 +1546,21 @@ pub(crate) fn run_experiment(
                 params.insert("counterexample".to_string(), cex);
             }
 
+            // `seed` is the base for per-trial seeds, not a literal to
+            // substitute, so take it out before steps are realized.
+            let seed = match params.remove("seed") {
+                None => None,
+                Some(v) => match v.parse::<u64>() {
+                    Ok(seed) => Some(seed),
+                    Err(_) => {
+                        task_failures.push(format!(
+                            "task {task_strings:?}: --params seed must be a non-negative integer, got '{v}'"
+                        ));
+                        continue;
+                    }
+                },
+            };
+
             let run_config = RunConfig {
                 experiment_name: experiment.name.clone(),
                 experiment_hash: experiment_hash.clone(),
@@ -1517,7 +1573,7 @@ pub(crate) fn run_experiment(
                 timeout: test.timeout,
                 short_circuit,
                 parallel,
-                seed: None,
+                seed,
                 mode: test.mode.clone(),
                 producer: producer_path.clone(),
                 consumer_test: consumer_test.clone(),
