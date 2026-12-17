@@ -17,7 +17,9 @@ i.e. `T left key val right`, with `E` the empty tree.
 - `prop_InsertValid` / `prop_DeleteValid` / `prop_UnionValid` — the resulting tree is still a BST (sorted, strict inequalities on both sides).
 - `prop_InsertPost` / `prop_DeletePost` / `prop_UnionPost` — `find k'` on the result matches the map-level post-condition.
 - `prop_InsertModel` / `prop_DeleteModel` / `prop_UnionModel` — `toList (op t)` matches the corresponding list-level operation on `toList t`.
-- `prop_InsertInsert`, `prop_InsertDelete`, `prop_DeleteInsert`, `prop_DeleteDelete`, `prop_InsertUnion`, `prop_DeleteUnion`, `prop_UnionDeleteInsert`, `prop_UnionUnionAssoc` — metamorphic laws between pairs of operations.
+- `prop_InsertInsert`, `prop_InsertDelete`, `prop_DeleteInsert`, `prop_DeleteDelete`, `prop_InsertUnion`, `prop_DeleteUnion`, `prop_UnionDeleteInsert`, `prop_UnionUnionIdem`, `prop_UnionUnionAssoc` — metamorphic laws between pairs of operations.
+
+The metamorphic laws compare trees as maps, by their in-order bindings (`toList`), as the Haskell workload does with `=~=`. `Spec.v` compares them by shape (`tree_eqb`, `=|=`), which is stricter than the map laws: a correct BST operation fixes the bindings, not the shape, and under `tree_eqb` seven of these laws fail on the correct implementation (witnesses in [etna-lean-bst](https://github.com/alpaylan/etna-lean-bst/tree/bug-quantification-proofs), `EtnaLean/BST/Findings.lean`).
 
 Each property is guarded by `isBST t -=>`, so the tester only counts false witnesses whose inputs were already valid BSTs.
 
@@ -151,7 +153,9 @@ Fixpoint union_ (l: Tree) (r: Tree) (f: nat) :=
 Instead of splitting the right tree around `k`, the mutant just grafts the right tree wholesale under the left root. Keys on the right tree that should compare against `k` no longer do, so the result is not a BST when those keys straddle `k`.
 
 - `prop_UnionValid` on two singletons `((T E 0 0 E) (T E 0 0 E))` is enough: the second tree gets placed under `key = 0` on the right, duplicating the key and breaking `isBST`.
-- `prop_UnionUnionAssoc` on `((T E 0 1 E) (T E 0 1 E) (T E 0 0 E))` — associativity breaks once the shape is non-canonical.
+- `prop_UnionUnionIdem` on `((T E 0 0 E))`: `union t t` grafts a second copy of the root under it, so the result's bindings `[(0,0),(0,0)]` are not `t`'s `[(0,0)]`.
+
+`prop_UnionUnionAssoc` is not a task for `union_6`. The mutant concatenates in-order lists (`toList (union a b) = toList a ++ toList b`), and append is associative, so associativity holds on every input as a map; this is proved in [etna-lean-bst](https://github.com/alpaylan/etna-lean-bst/tree/bug-quantification-proofs) (`EtnaLean/BST/Claims/Union6Assoc.lean`, `unionUnionAssoc_holds`). Its earlier witness `((T E 0 1 E) (T E 0 1 E) (T E 0 0 E))` fails only under `Spec.v`'s shape equality: both sides have the bindings `[(0,1),(0,1),(0,0)]` but different shapes.
 
 ### `union_7` — right-biases on equal keys and mishandles unequal ones
 

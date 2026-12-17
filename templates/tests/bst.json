@@ -205,7 +205,7 @@
             },
             {
                 "strategy": "BespokeGenerator",
-                "property": "UnionUnionAssoc"
+                "property": "UnionUnionIdem"
             }
         ]
     },
