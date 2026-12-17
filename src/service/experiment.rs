@@ -538,6 +538,7 @@ pub fn run_experiment_at(
         short_circuit,
         parallel,
         params,
+        crosscheck,
     } = options;
 
     tracing::trace!("running experiment with name '{:?}'", experiment.name);
@@ -638,6 +639,10 @@ pub fn run_experiment_at(
         }
     }
 
+    if crosscheck {
+        crosscheck_after_run(&mgr, &experiment, &all_tests, &cli_params)?;
+    }
+
     git_driver::commit(&experiment.path, "Experiment is completed")?;
 
     if !failures.is_empty() {
@@ -649,6 +654,63 @@ pub fn run_experiment_at(
         );
     }
 
+    Ok(())
+}
+
+/// `run --crosscheck`: replay the counterexamples the store holds for the
+/// tests just run on the unmutated program, record each replay in the store
+/// (mode `crosscheck`, so no result selection picks it up, and later checks
+/// reuse it), and log a summary. A bug that was already in the code is a
+/// warning, not a run failure: the trials themselves ran fine.
+fn crosscheck_after_run(
+    mgr: &Arc<Mutex<Manager>>,
+    experiment: &ExperimentMetadata,
+    tests: &[Test],
+    params: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    use super::experiment_check::{crosscheck, crosscheck_record, Replay};
+
+    let metrics = mgr.lock().unwrap().require_store()?.metrics.clone();
+    let mut load = |name: &str| crate::driver::load_workload(experiment, name).ok();
+    let groups = crosscheck(experiment, tests, &metrics, params, usize::MAX, &mut load);
+    let (mut confirmed, mut preexisting, mut unavailable) = (0, 0, 0);
+    for group in &groups {
+        let Some(replays) = &group.replays else {
+            unavailable += group.found;
+            tracing::warn!(
+                "cross-check: '{}' has no `test` capability; {} counterexample(s) not replayed",
+                group.workload,
+                group.found
+            );
+            continue;
+        };
+        for (cex, replay) in replays {
+            match replay {
+                Replay::Confirmed => confirmed += 1,
+                Replay::Preexisting => {
+                    preexisting += 1;
+                    tracing::warn!(
+                        "cross-check: {} {:?} mutations {:?}: counterexample {cex} also fails \
+                         on the unmutated program, so the bug was already there",
+                        group.workload,
+                        group.task,
+                        group.mutations
+                    );
+                }
+                Replay::Unavailable(why) => {
+                    unavailable += 1;
+                    tracing::warn!("cross-check: couldn't replay {cex}: {why}");
+                }
+            }
+            if let Some(record) = crosscheck_record(group, cex, replay) {
+                mgr.lock().unwrap().require_store_mut()?.push(record)?;
+            }
+        }
+    }
+    tracing::info!(
+        "cross-check: {confirmed} confirmed, {preexisting} already in the unmutated program, \
+         {unavailable} not replayed"
+    );
     Ok(())
 }
 

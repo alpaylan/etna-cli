@@ -60,6 +60,8 @@ pub struct RunExperimentRequest {
     pub parallel: bool,
     #[serde(default)]
     pub params: Vec<(String, String)>,
+    #[serde(default)]
+    pub crosscheck: bool,
 }
 
 /// Response for running an experiment (async job)
@@ -201,6 +203,7 @@ pub async fn run_experiment(
         short_circuit: request.short_circuit,
         parallel: request.parallel,
         params: request.params,
+        crosscheck: request.crosscheck,
     };
 
     // Create a job for the experiment run

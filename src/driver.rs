@@ -73,6 +73,9 @@ pub(crate) struct RunConfig {
     pub(crate) consumer_test: Option<ConsumerSteps>,
     /// Set by the job manager to stop the run; also kills a running trial.
     pub(crate) cancel_flag: Option<Arc<RwLock<bool>>>,
+    /// Recorded in every metric: the etna version, and the commit of each
+    /// workload (and whether it had uncommitted changes) the trial ran.
+    pub(crate) provenance: Object,
 }
 
 /// Run `cmd` under `timeout`, killing it early if `run_config`'s job is
@@ -536,6 +539,7 @@ fn build_context(run_config: &RunConfig, trial: usize) -> Object {
     for (k, v) in &run_config.task {
         ctx.insert(k.to_owned(), Value::String(v.to_owned()));
     }
+    ctx.extend(run_config.provenance.clone());
 
     ctx
 }
@@ -1491,6 +1495,19 @@ pub(crate) fn run_experiment(
         // Apply marauders mutations to the primary target only.
         let mut project = workload_project(&primary_dir, &primary_lang, &custom_languages)?;
         marauders::reset_all(&mut project)?;
+        // Record what produced the results before mutations dirty the tree.
+        let mut provenance = Object::new();
+        provenance.insert("etna_version".into(), env!("CARGO_PKG_VERSION").into());
+        for (prefix, dir) in std::iter::once(("workload", &primary_dir)).chain(
+            producer_path
+                .as_ref()
+                .map(|p| ("producer_workload", &p.dir)),
+        ) {
+            if let Some((commit, dirty)) = crate::git_driver::source_state(dir) {
+                provenance.insert(format!("{prefix}_commit"), commit.into());
+                provenance.insert(format!("{prefix}_dirty"), dirty.into());
+            }
+        }
         for variant in test.mutations.iter() {
             marauders::set_variant(&mut project, variant)?;
         }
@@ -1727,6 +1744,7 @@ pub(crate) fn run_experiment(
                 producer: producer_path.clone(),
                 consumer_test: consumer_test.clone(),
                 cancel_flag: cancel_flag.clone(),
+                provenance: provenance.clone(),
             };
 
             let result = run(

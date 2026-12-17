@@ -69,9 +69,24 @@ Options:
   -s, --short-circuit
   -p, --parallel
       --params <KEY=VALUE>
+      --crosscheck
+      --store <PATH>
 ```
 
 `--params` may be repeated; values passed here override parameters defined in the test JSON files. The keys `trials` and `timeout` are special-cased: they override the test's top-level `trials` (integer) and `timeout` (seconds) run-loop fields, so e.g. `--params trials=1 --params timeout=5` shortens a run without editing the test file. `--parallel` requires the tested run to be effect-free — effectful runs in parallel are not guaranteed to produce deterministic results.
+
+`--crosscheck` replays, after the run, each found bug's counterexample on the
+unmutated program, through the workload's `test` capability. If the
+counterexample fails there too, the bug was already in the code, not
+introduced by the mutation. Each replay is recorded in the store with
+`"mode": "crosscheck"` and `"status": "confirmed"` or `"preexisting"`.
+`visualize` and `compare` never select these records, and
+`experiment check` reuses them instead of replaying again.
+
+Every metric also records what produced it: `etna_version`, and
+`workload_commit` / `workload_dirty` for the workload's checkout (plus
+`producer_workload_*` in cross mode). The dirty flag is taken before
+mutations are applied.
 
 ### `experiment check`
 

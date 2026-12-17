@@ -73,6 +73,7 @@ fn run(exp_name: &str, test_name: &str) -> anyhow::Result<()> {
             short_circuit: false,
             parallel: false,
             params: vec![],
+            crosscheck: false,
         },
         None,
     )
@@ -131,6 +132,12 @@ fn solve_mode_runs_and_logs_metric() {
         "no 'passed' metric from the harness: {:#?}",
         metrics
     );
+    // Provenance: what produced each result (#18).
+    let data = &metrics[0]["data"];
+    assert_eq!(data["etna_version"], env!("CARGO_PKG_VERSION"), "{data}");
+    let commit = data["workload_commit"].as_str().expect("workload_commit");
+    assert_eq!(commit.len(), 40, "{commit}");
+    assert!(data["workload_dirty"].is_boolean(), "{data}");
 }
 
 #[test]

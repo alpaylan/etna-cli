@@ -13,6 +13,7 @@ pub fn invoke(
     short_circuit: bool,
     parallel: bool,
     cli_params: Vec<(String, String)>,
+    crosscheck: bool,
 ) -> anyhow::Result<()> {
     let options = RunExperimentOptions {
         experiment_name: experiment.name.clone(),
@@ -20,6 +21,7 @@ pub fn invoke(
         short_circuit,
         parallel,
         params: cli_params,
+        crosscheck,
     };
     run_experiment_at(mgr, experiment, options, None)
 }
