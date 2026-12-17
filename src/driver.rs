@@ -1884,7 +1884,7 @@ fn log_process_lines(
 
     let mut logs = Vec::new();
     for json in results {
-        tracing::info!("Found JSON object: {:?}", json);
+        tracing::debug!("Found JSON object: {:?}", json);
         let mut merged = context.clone();
         // Drop task-specified docs counterexample; keep runtime data only.
         merged.remove("counterexample");
@@ -2017,7 +2017,7 @@ mod tests {
     #[serial_test::serial]
     fn once_setup_steps_run_once() {
         let home = tempfile::tempdir().unwrap();
-        std::env::set_var("ETNA_HOME", home.path());
+        let _env = crate::fs_util::EnvGuard::set(&[("ETNA_HOME", home.path().to_str().unwrap())]);
         let dir = tempfile::tempdir().unwrap();
         let counter = dir.path().join("count");
         let step = Step::Command {
@@ -2058,7 +2058,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(runs(), 2);
-        std::env::remove_var("ETNA_HOME");
     }
 
     fn none_tags() -> HashMap<String, Vec<String>> {

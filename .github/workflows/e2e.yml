@@ -1,0 +1,45 @@
+name: E2E (real workload)
+
+# Runs etna against a real catalog workload: add, build, smoke-test, run a
+# small experiment, compare and check. The unit and integration tests use a
+# fixture harness; this catches breakage in real adapters, real builds, and
+# the catalog. Nightly and on demand rather than per PR: it depends on the
+# network and on the workload repository.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      workload:
+        description: Catalog workload to run
+        default: bst-rust
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The workload pins plain `nightly`, which breaks when nightly drops
+      # a feature it uses; pin a known-good one so this job tests etna.
+      WORKLOAD_TOOLCHAIN: nightly-2026-03-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install rust toolchains
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup toolchain install "$WORKLOAD_TOOLCHAIN" --profile minimal
+
+      - name: Configure git
+        run: |
+          git config --global user.email "etna-ci@example.com"
+          git config --global user.name "etna-ci"
+          git config --global init.defaultBranch main
+
+      - name: Build etna
+        run: cargo build --bin etna
+
+      - name: Run the e2e script
+        env:
+          E2E_WORKLOAD: ${{ github.event.inputs.workload || 'bst-rust' }}
+        run: RUSTUP_TOOLCHAIN="$WORKLOAD_TOOLCHAIN" scripts/e2e-real-workload.sh "$PWD/target/debug/etna"

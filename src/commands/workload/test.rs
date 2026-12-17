@@ -59,6 +59,13 @@ pub fn invoke(
         tasks: tasks.clone(),
     };
     let (metrics, error) = probe(&experiment, &test, &params)?;
+    // Nothing ran at all (typically the build failed): say that once,
+    // rather than "no result" for every task.
+    if metrics.is_empty() {
+        if let Some(e) = error {
+            return Err(e.context(format!("workload '{}' didn't run", wl.name)));
+        }
+    }
 
     println!(
         "workload '{}' on {}:",

@@ -163,3 +163,37 @@ mod lock_tests {
         assert!(FileLock::try_exclusive(&path).unwrap().is_some());
     }
 }
+
+/// Test-only: set environment variables for the guard's lifetime, restoring
+/// what was there before on drop (also when the test panics), so one test's
+/// settings don't leak into the next test in the same process. Use with
+/// `#[serial]`: the environment is process-wide.
+#[cfg(test)]
+pub(crate) struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
+
+#[cfg(test)]
+impl EnvGuard {
+    pub(crate) fn set(vars: &[(&str, &str)]) -> Self {
+        let saved = vars
+            .iter()
+            .map(|(k, v)| {
+                let old = std::env::var_os(k);
+                std::env::set_var(k, v);
+                (k.to_string(), old)
+            })
+            .collect();
+        EnvGuard(saved)
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, old) in self.0.drain(..) {
+            match old {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+    }
+}

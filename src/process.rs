@@ -720,9 +720,12 @@ while True:
         );
         command.env("MARKER", &marker).env("PID_FILE", &pid_file);
 
-        let result = run_command_tree_with_timeout(command, Duration::from_millis(200)).unwrap();
+        // The timeout must outlast python's startup, which takes well over
+        // 200ms on a loaded machine: before `setsid` the child is still in
+        // the group, gets killed with it, and the test fails spuriously.
+        let result = run_command_tree_with_timeout(command, Duration::from_millis(1500)).unwrap();
         assert!(result.timed_out);
-        assert!(wait_until(Duration::from_secs(1), || pid_file.exists()));
+        assert!(wait_until(Duration::from_secs(5), || pid_file.exists()));
 
         let size_after_timeout = file_len(&marker);
         thread::sleep(Duration::from_millis(250));
