@@ -180,12 +180,12 @@ pub(crate) fn run() -> anyhow::Result<()> {
             ExperimentCommand::Clone { url, path, reference } => {
                 commands::experiment::clone::invoke(mgr, url, path, reference)
             }
-            ExperimentCommand::Run { name: _, tests, short_circuit, parallel, params, store } => {
+            ExperimentCommand::Run { name: _, tests, short_circuit, parallel, params, store, crosscheck } => {
                 let mut experiment = experiment.unwrap();
                 if let Some(path) = store {
                     experiment.store = path;
                 }
-                commands::experiment::run::invoke(mgr, experiment, tests, short_circuit, parallel, params)
+                commands::experiment::run::invoke(mgr, experiment, tests, short_circuit, parallel, params, crosscheck)
             },
             ExperimentCommand::Show {
                         name,
@@ -367,6 +367,10 @@ enum ExperimentCommand {
         /// Override the path to the metric store (default: <experiment>/store.jsonl)
         #[clap(long)]
         store: Option<PathBuf>,
+        /// After the run, replay every found bug's counterexample on the
+        /// unmutated program and record whether the bug was already there
+        #[clap(long)]
+        crosscheck: bool,
     },
     #[clap(
         name = "check",

@@ -64,6 +64,7 @@ fn job_manager_tracks_a_real_experiment_run() {
         short_circuit: false,
         parallel: false,
         params: vec![],
+        crosscheck: false,
     };
     let job_id = jm.create_experiment_run_job(&opts).expect("create job");
 
@@ -96,6 +97,7 @@ fn job_manager_cancels_a_live_run() {
         short_circuit: false,
         parallel: false,
         params: vec![],
+        crosscheck: false,
     };
     let job_id = jm.create_experiment_run_job(&opts).expect("create job");
     jm.update_job_status(&job_id, JobStatus::Running).unwrap();
@@ -107,6 +109,7 @@ fn job_manager_cancels_a_live_run() {
         short_circuit: opts.short_circuit,
         parallel: opts.parallel,
         params: opts.params.clone(),
+        crosscheck: false,
     };
 
     let t = thread::spawn(move || {

@@ -37,6 +37,10 @@ pub struct RunExperimentOptions {
     pub short_circuit: bool,
     pub parallel: bool,
     pub params: Vec<(String, String)>,
+    /// After the run, replay each found bug's counterexample on the
+    /// unmutated program and record whether the bug was already there.
+    #[serde(default)]
+    pub crosscheck: bool,
 }
 
 /// Options for visualizing experiment results

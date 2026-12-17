@@ -458,9 +458,74 @@ fn counterexample(m: &Metric) -> Option<String> {
     }
 }
 
+/// Per mutated program (workload and mutation set) across every solve-mode
+/// test: trials recorded, trials that found the bug, and the strategies and
+/// properties that tried.
+#[derive(Default)]
+struct MutantTally {
+    trials: usize,
+    found: usize,
+    strategies: BTreeSet<String>,
+    properties: BTreeSet<String>,
+}
+
+fn mutant_tallies(
+    tests: &[(String, Test)],
+    metrics: &[Metric],
+) -> BTreeMap<(String, Vec<String>), MutantTally> {
+    let mut tallies: BTreeMap<(String, Vec<String>), MutantTally> = BTreeMap::new();
+    for (_, test) in tests {
+        if test.mutations.is_empty() || !matches!(test.mode, Mode::Solve) {
+            continue;
+        }
+        let mut key_mutations = test.mutations.clone();
+        key_mutations.sort();
+        let tally = tallies
+            .entry((test.workload.clone(), key_mutations))
+            .or_default();
+        for task in tasks_of(test) {
+            let ms = matching(metrics, test, &task, &test.mutations);
+            tally.trials += ms.iter().filter(|m| outcome(m) != Outcome::Aborted).count();
+            tally.found += ms
+                .iter()
+                .filter(|m| outcome(m) == Outcome::FoundBug)
+                .count();
+            if !ms.is_empty() {
+                tally.strategies.extend(task.get("strategy").cloned());
+                tally.properties.extend(task.get("property").cloned());
+            }
+        }
+    }
+    tallies
+}
+
 fn check_store(tests: &[(String, Test)], metrics: &[Metric], report: &mut CheckReport) {
     let before = report.findings.len();
     let mut checked_tasks = 0;
+    let tallies = mutant_tallies(tests, metrics);
+    let never_detected = |test: &Test| {
+        let mut m = test.mutations.clone();
+        m.sort();
+        tallies
+            .get(&(test.workload.clone(), m))
+            .is_some_and(|t| t.found == 0)
+    };
+    for ((workload, mutations), t) in &tallies {
+        if t.trials > 0 && t.found == 0 {
+            report.push(
+                Verdict::Todo,
+                STORE,
+                format!(
+                    "{workload} mutations {mutations:?}: never detected, in {} trial(s) across \
+                     {} strateg(ies) and {} propert(ies); it may be equivalent to the \
+                     unmutated program, or no property reaches it",
+                    t.trials,
+                    t.strategies.len().max(1),
+                    t.properties.len().max(1)
+                ),
+            );
+        }
+    }
     for (file, test) in tests {
         for task in tasks_of(test) {
             checked_tasks += 1;
@@ -514,10 +579,13 @@ fn check_store(tests: &[(String, Test)], metrics: &[Metric], report: &mut CheckR
                 .iter()
                 .filter(|m| outcome(m) == Outcome::FoundBug)
                 .collect();
+            // A mutant no strategy ever detects is reported once, above;
+            // per task, only a miss on a mutant others did detect.
             if !test.mutations.is_empty()
                 && matches!(test.mode, Mode::Solve)
                 && found.is_empty()
                 && aborted.is_empty()
+                && !never_detected(test)
             {
                 report.push(
                     Verdict::Todo,
@@ -667,18 +735,111 @@ fn check_base_passes(
     }
 }
 
-fn check_crosscheck(
+/// What replaying one counterexample on the unmutated program showed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Replay {
+    /// It passes there: the mutation caused the failure.
+    Confirmed,
+    /// It fails there too: the bug was already in the code.
+    Preexisting,
+    /// It couldn't be replayed, for the reason given.
+    Unavailable(String),
+}
+
+/// The counterexamples of one (workload, task, mutations) and their replays.
+#[derive(Debug)]
+pub(crate) struct CrossGroup {
+    pub(crate) workload: String,
+    pub(crate) task: HashMap<String, String>,
+    pub(crate) mutations: Vec<String>,
+    /// `None` when the workload has no `test` capability to replay with.
+    pub(crate) replays: Option<Vec<(String, Replay)>>,
+    /// Distinct counterexamples (beyond `max_replays`) not replayed.
+    pub(crate) skipped: usize,
+    pub(crate) found: usize,
+}
+
+impl CrossGroup {
+    fn describe(&self) -> String {
+        format!(
+            "{} {} mutations {:?}",
+            self.workload,
+            describe_task(&self.task),
+            self.mutations
+        )
+    }
+}
+
+/// The store record of a replay, so later checks and runs reuse it instead
+/// of replaying again. Its mode, `crosscheck`, keeps it out of every
+/// result selection.
+pub(crate) fn crosscheck_record(group: &CrossGroup, cex: &str, replay: &Replay) -> Option<Metric> {
+    let status = match replay {
+        Replay::Confirmed => "confirmed",
+        Replay::Preexisting => "preexisting",
+        Replay::Unavailable(_) => return None,
+    };
+    let mut data = serde_json::Map::new();
+    data.insert("workload".into(), group.workload.clone().into());
+    data.insert("mutations".into(), serde_json::json!(group.mutations));
+    for (k, v) in &group.task {
+        data.insert(k.clone(), v.clone().into());
+    }
+    data.insert("mode".into(), "crosscheck".into());
+    data.insert("counterexample".into(), cex.into());
+    data.insert("status".into(), status.into());
+    data.insert("timestamp".into(), chrono::Utc::now().to_rfc3339().into());
+    Some(Metric {
+        data,
+        hash: String::new(),
+    })
+}
+
+/// A replay already recorded in the store, if any.
+fn recorded_replay(
+    metrics: &[Metric],
+    workload: &str,
+    task: &HashMap<String, String>,
+    mutations: &Vec<String>,
+    cex: &str,
+) -> Option<Replay> {
+    metrics.iter().rev().find_map(|m| {
+        metric_matches(
+            m,
+            None,
+            Some(workload),
+            Some(mutations),
+            task,
+            None,
+            None,
+            Some("crosscheck"),
+            None,
+        )?;
+        if counterexample(m).as_deref() != Some(cex) {
+            return None;
+        }
+        match m.data.get("status").and_then(Value::as_str) {
+            Some("confirmed") => Some(Replay::Confirmed),
+            Some("preexisting") => Some(Replay::Preexisting),
+            _ => None,
+        }
+    })
+}
+
+/// Replay the counterexamples `metrics` record for `tests` on the unmutated
+/// program, through the workload's `test` capability, at most `max_replays`
+/// per task. Replays already recorded in `metrics` are reused.
+pub(crate) fn crosscheck(
     experiment: &ExperimentMetadata,
-    tests: &[(String, Test)],
+    tests: &[Test],
     metrics: &[Metric],
     params: &HashMap<String, String>,
     max_replays: usize,
     load: &mut impl FnMut(&str) -> Option<Workload>,
-    report: &mut CheckReport,
-) {
-    let before = report.findings.len();
+) -> Vec<CrossGroup> {
+    let mut groups = Vec::new();
     let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-    for (_, test) in tests {
+    for test in tests {
         if test.mutations.is_empty() || matches!(test.mode, Mode::Cross { .. }) {
             continue;
         }
@@ -696,27 +857,27 @@ fn check_crosscheck(
             if cexs.is_empty() {
                 continue;
             }
-            let what = format!(
-                "{wl} {} mutations {:?}",
-                describe_task(&task),
-                test.mutations
-            );
+            let found = cexs.len();
+            let mut group = CrossGroup {
+                workload: wl.clone(),
+                task: task.clone(),
+                mutations: test.mutations.clone(),
+                replays: None,
+                skipped: 0,
+                found,
+            };
             if workload.steps.capability(Capability::Test).is_err() {
-                report.push(
-                    Verdict::Todo,
-                    CROSSCHECK,
-                    format!(
-                        "{what}: workload has no `test` capability, so its {} \
-                         counterexample(s) can't be replayed",
-                        cexs.len()
-                    ),
-                );
+                groups.push(group);
                 continue;
             }
-            let skipped = cexs.len().saturating_sub(max_replays);
+            group.skipped = found.saturating_sub(max_replays);
             cexs.truncate(max_replays);
-            let mut confirmed = 0;
-            for cex in &cexs {
+            let mut replays = Vec::new();
+            for cex in cexs {
+                if let Some(r) = recorded_replay(metrics, &wl, &task, &test.mutations, &cex) {
+                    replays.push((cex, r));
+                    continue;
+                }
                 let replay = Test {
                     workload: wl.clone(),
                     trials: 1,
@@ -728,61 +889,100 @@ fn check_crosscheck(
                     params: test.params.clone(),
                     tasks: vec![task_value.clone()],
                 };
-                let (ms, error) = match probe(experiment, &replay, params) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        report.push(
-                            Verdict::Todo,
-                            CROSSCHECK,
-                            format!("{what}: couldn't replay {cex}: {e:#}"),
-                        );
-                        continue;
+                let verdict = match probe(experiment, &replay, params) {
+                    Err(e) => Replay::Unavailable(format!("{e:#}")),
+                    Ok((ms, error)) => {
+                        let ms = matching(&ms, &replay, &task, &vec![]);
+                        if ms.iter().any(|m| outcome(m) == Outcome::FoundBug) {
+                            Replay::Preexisting
+                        } else if ms.is_empty() || ms.iter().any(|m| outcome(m) == Outcome::Aborted)
+                        {
+                            Replay::Unavailable(
+                                error
+                                    .map(|e| format!("{e:#}"))
+                                    .unwrap_or_else(|| "the replay recorded no result".into()),
+                            )
+                        } else {
+                            Replay::Confirmed
+                        }
                     }
                 };
-                let ms = matching(&ms, &replay, &task, &vec![]);
-                if ms.iter().any(|m| outcome(m) == Outcome::FoundBug) {
-                    report.push(
-                        Verdict::Failed,
-                        CROSSCHECK,
-                        format!(
-                            "{what}: counterexample {cex} also fails on the unmutated \
-                             program, so this bug was already there"
-                        ),
-                    );
-                } else if ms.is_empty() || ms.iter().any(|m| outcome(m) == Outcome::Aborted) {
-                    report.push(
-                        Verdict::Todo,
-                        CROSSCHECK,
-                        format!(
-                            "{what}: couldn't replay {cex}{}",
-                            error.map(|e| format!(": {e:#}")).unwrap_or_default()
-                        ),
-                    );
-                } else {
-                    confirmed += 1;
-                }
+                replays.push((cex, verdict));
             }
-            if confirmed > 0 {
-                report.push(
-                    Verdict::Passed,
-                    CROSSCHECK,
-                    format!(
-                        "{what}: {confirmed} counterexample(s) pass on the unmutated program{}",
-                        if skipped > 0 {
-                            format!(" ({skipped} more not replayed; raise --max-replays)")
-                        } else {
-                            String::new()
-                        }
-                    ),
-                );
-            }
+            group.replays = Some(replays);
+            groups.push(group);
         }
     }
-    if report.findings.len() == before {
+    groups
+}
+
+fn check_crosscheck(
+    experiment: &ExperimentMetadata,
+    tests: &[(String, Test)],
+    metrics: &[Metric],
+    params: &HashMap<String, String>,
+    max_replays: usize,
+    load: &mut impl FnMut(&str) -> Option<Workload>,
+    report: &mut CheckReport,
+) {
+    let tests: Vec<Test> = tests.iter().map(|(_, t)| t.clone()).collect();
+    let groups = crosscheck(experiment, &tests, metrics, params, max_replays, load);
+    if groups.is_empty() {
         report.push(
             Verdict::Passed,
             CROSSCHECK,
             "no recorded counterexamples to cross-check",
         );
+    }
+    for group in &groups {
+        let what = group.describe();
+        let Some(replays) = &group.replays else {
+            report.push(
+                Verdict::Todo,
+                CROSSCHECK,
+                format!(
+                    "{what}: workload has no `test` capability, so its {} counterexample(s) \
+                     can't be replayed",
+                    group.found
+                ),
+            );
+            continue;
+        };
+        let mut confirmed = 0;
+        for (cex, replay) in replays {
+            match replay {
+                Replay::Confirmed => confirmed += 1,
+                Replay::Preexisting => report.push(
+                    Verdict::Failed,
+                    CROSSCHECK,
+                    format!(
+                        "{what}: counterexample {cex} also fails on the unmutated program, so \
+                         this bug was already there"
+                    ),
+                ),
+                Replay::Unavailable(why) => report.push(
+                    Verdict::Todo,
+                    CROSSCHECK,
+                    format!("{what}: couldn't replay {cex}: {why}"),
+                ),
+            }
+        }
+        if confirmed > 0 {
+            report.push(
+                Verdict::Passed,
+                CROSSCHECK,
+                format!(
+                    "{what}: {confirmed} counterexample(s) pass on the unmutated program{}",
+                    if group.skipped > 0 {
+                        format!(
+                            " ({} more not replayed; raise --max-replays)",
+                            group.skipped
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
+            );
+        }
     }
 }

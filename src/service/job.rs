@@ -295,6 +295,7 @@ mod tests {
             short_circuit: false,
             parallel: false,
             params: vec![],
+            crosscheck: false,
         };
 
         let job_id = manager.create_experiment_run_job(&options).unwrap();
@@ -345,6 +346,7 @@ mod tests {
             short_circuit: false,
             parallel: false,
             params: vec![],
+            crosscheck: false,
         };
 
         let job_id = manager.create_experiment_run_job(&options).unwrap();

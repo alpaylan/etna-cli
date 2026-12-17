@@ -97,6 +97,7 @@ fn invalid_mode_json_fails_run() {
             short_circuit: false,
             parallel: false,
             params: vec![],
+            crosscheck: false,
         },
         None,
     )
@@ -150,6 +151,7 @@ fn cancel_flag_aborts_run() {
                 short_circuit: false,
                 parallel: false,
                 params: vec![],
+                crosscheck: false,
             },
             Some(flag),
         )
@@ -206,6 +208,7 @@ fn run_cross_with_hang(exp_label: &str, property: &str, expected_in_store: &str)
             short_circuit: false,
             parallel: false,
             params: vec![],
+            crosscheck: false,
         },
         None,
     )
@@ -359,6 +362,7 @@ fn failing_task_fails_the_run_but_later_tasks_still_run() {
             short_circuit: false,
             parallel: false,
             params: vec![],
+            crosscheck: false,
         },
         None,
     )
@@ -402,6 +406,7 @@ fn service_run_applies_trials_and_timeout_params() {
                 ("trials".into(), "3".into()),
                 ("timeout".into(), "7".into()),
             ],
+            crosscheck: false,
         },
         None,
     )
@@ -447,6 +452,7 @@ fn a_second_concurrent_run_of_an_experiment_is_refused() {
                 short_circuit: false,
                 parallel: false,
                 params: vec![],
+                crosscheck: false,
             },
             None,
         )
@@ -516,6 +522,7 @@ fn steps_that_use_seed_get_a_reproducible_per_trial_seed() {
                 short_circuit: false,
                 parallel: false,
                 params,
+                crosscheck: false,
             },
             None,
         )

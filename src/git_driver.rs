@@ -169,6 +169,24 @@ pub(crate) fn commit(repo_path: &Path, message: &str) -> anyhow::Result<String> 
     Ok(head.id().to_string())
 }
 
+/// The commit checked out at `dir` and whether the tree has uncommitted
+/// changes, or `None` if `dir` isn't in a git work tree.
+pub(crate) fn source_state(dir: &Path) -> Option<(String, bool)> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let commit = git(&["rev-parse", "HEAD"])?;
+    let dirty = git(&["status", "--porcelain", "--", "."]).is_some_and(|s| !s.is_empty());
+    Some((commit, dirty))
+}
+
 /// Get the hash of the head of a git repository
 pub(crate) fn _head_hash(repo_path: &Path) -> anyhow::Result<String> {
     let git_repo = git2::Repository::open(repo_path).context("Failed to open git repository")?;
