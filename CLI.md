@@ -183,6 +183,43 @@ Under both, an aborted trial (a harness error) makes its group NaN. The raw
 CSV (`figures/<figure>_raw.csv`) ends with `solved` and `trials` columns, so
 the solve rate is always available.
 
+### `experiment compare`
+
+Compares strategies (or any other field, with `--by`) by how fast they find
+bugs. Unlike `visualize`, it uses every trial: a trial that didn't find the
+bug is right-censored at the time it stopped, not dropped and not averaged
+in.
+
+```text
+Usage: etna experiment compare [OPTIONS] --tests <TESTS>...
+
+Options:
+  -n, --name <NAME>
+  -t, --tests <TESTS>...
+      --by <FIELD>                 # default: strategy
+      --within <FIELDS>...         # default: workload property mutations mode (what a task is)
+      --figure <NAME>              # default: compare
+      --confidence <LEVEL>         # default: 0.95
+      --bootstrap <N>              # default: 2000 resamples
+      --store <PATH>
+```
+
+It prints, and writes under `figures/`:
+
+- Per strategy: trials, solve rate with a Wilson interval, and the
+  Kaplan–Meier median time to failure with a bootstrap interval
+  (`<figure>_summary.csv`). An interval end is `unbounded` when the data
+  can't bound it, because too many trials never found the bug.
+- Per pair of strategies: the log-rank test stratified by task, so a
+  strategy isn't credited for having been run on easier tasks. Also a
+  task-by-task tally of which one has the lower median, which one alone
+  solved the task, and ties.
+- The Kaplan–Meier curves: the fraction of trials that found the bug by
+  each time, as CSV (`<figure>_km.csv`) and as a chart on a log time axis
+  (`<figure>_km.svg`).
+
+Aborted trials are left out and counted; `etna experiment check` lists them.
+
 ### `experiment visualize-json`
 
 Render a bucket chart from a pre-computed JSON file.

@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod commands;
 pub mod config;
 pub mod driver;
