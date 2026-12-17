@@ -166,7 +166,7 @@ Instead of splitting the right tree around `k`, the mutant just grafts the right
     else union_ (T l' k' v' r') (T l k v r) f'
 ```
 
-Only branches when `k <? k'` is exactly right; the `else` swaps sides and recurses, which picks the right tree's value on the next equality. The tree shape is preserved when keys are non-overlapping, so `UnionValid` does not fail, but any metamorphic property that depends on *which* value wins at a duplicate key (`UnionModel`, `UnionPost`) flips. The counterexample `((T E -1 0 E) (T (T E -2 1 E) 0 0 E))` for `UnionModel` shows the discrepancy: the expected toList differs from the computed one.
+The `k <? k'` branch grafts the right tree under the left root without splitting it (as `union_6` does), so keys of the right tree that are smaller than `k` end up on the wrong side and `UnionValid` fails: `((T E 1 0 E) (T (T E 0 0 E) 2 0 E))` gives `T E 1 0 (T (T E 0 0 E) 2 0 E)`, whose in-order keys are 1, 0, 2. The `else` swaps sides and recurses, which picks the right tree's value on the next equality, so any property that depends on *which* value wins at a duplicate key (`UnionModel`, `UnionPost`) flips. The counterexample `((T E -1 0 E) (T (T E -2 1 E) 0 0 E))` for `UnionModel` shows the discrepancy: the expected toList differs from the computed one.
 
 ### `union_8` — swaps sides on the fallthrough
 
