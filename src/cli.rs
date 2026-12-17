@@ -211,12 +211,12 @@ pub(crate) fn run() -> anyhow::Result<()> {
                     filter,
                 )
             }
-            ExperimentCommand::Visualize { name: _, figure, tests, groupby, aggby, metric, buckets, max, visualization_type, hatched, store } => {
+            ExperimentCommand::Visualize { name: _, figure, tests, groupby, aggby, metric, buckets, max, visualization_type, hatched, stat, store } => {
                 let mut experiment = experiment.unwrap();
                 if let Some(path) = store {
                     experiment.store = path;
                 }
-                commands::experiment::visualize::invoke(mgr, experiment, figure, tests, groupby, aggby, metric, buckets, max, visualization_type, hatched)
+                commands::experiment::visualize::invoke(mgr, experiment, figure, tests, groupby, aggby, metric, buckets, max, visualization_type, hatched, stat)
             },
             ExperimentCommand::VisualizeJson { input, output } => commands::experiment::visualize::draw_bucket_chart_from_json(&input, &output),
             ExperimentCommand::Report { name: _, output, publish, strip_counterexamples, json_output, store } => {
@@ -435,6 +435,11 @@ enum ExperimentCommand {
         /// e.g., --hatched 1,3 for every other group starting from index 1
         #[clap(long, value_parser, num_args = 0.., value_delimiter = ',')]
         hatched: Vec<usize>,
+        /// How each group's trials become one value: `all` is the mean and
+        /// needs every trial to finish (any timeout gives NaN); `partial` is
+        /// the median, reported when more than half the trials found the bug
+        #[clap(long, default_value_t = commands::experiment::visualize::Stat::All)]
+        stat: commands::experiment::visualize::Stat,
         /// Override the path to the metric store (default: <experiment>/store.jsonl)
         #[clap(long)]
         store: Option<PathBuf>,
