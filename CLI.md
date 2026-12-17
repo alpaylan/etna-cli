@@ -302,6 +302,8 @@ Options:
 ### `workload build`
 
 Runs the workload's setup and build steps, as a run does before its trials.
+Steps that use the strategy (see PROTOCOL.md) take it as
+`--params strategy=NAME`.
 
 ```text
 Usage: etna workload build [OPTIONS] <WORKLOAD>
