@@ -137,6 +137,24 @@ impl FileLock {
     }
 }
 
+impl Drop for FileLock {
+    /// Release the lock explicitly. Closing the file alone is not enough: a
+    /// `flock` lock belongs to the open file description, and a child process
+    /// forked by any thread of this process holds a copy of every descriptor
+    /// until it execs (the file is `O_CLOEXEC`), so the lock would outlive this
+    /// `FileLock` for as long as that child takes to exec. `LOCK_UN` drops the
+    /// lock from the description whatever other copies exist.
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            unsafe {
+                libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 /// A stable (across processes and etna versions) 64-bit FNV-1a hash, for
 /// naming per-path lock files.
 pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -161,6 +179,50 @@ mod lock_tests {
         assert!(FileLock::try_exclusive(&path).unwrap().is_none());
         drop(first);
         assert!(FileLock::try_exclusive(&path).unwrap().is_some());
+    }
+
+    /// Regression: a lock must be free as soon as its `FileLock` is dropped,
+    /// even while other threads fork child processes, which hold a copy of
+    /// every descriptor until they exec. Before `Drop` released the lock
+    /// explicitly, about one round in eight here found it still held (and the
+    /// test above failed now and then in a parallel `cargo test`).
+    #[test]
+    fn lock_is_free_after_drop_while_children_spawn() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        // `current_dir` keeps std on the fork + exec path.
+                        let _ = std::process::Command::new("true").current_dir("/").status();
+                    }
+                })
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let mut held_after_drop = 0;
+        for _ in 0..1000 {
+            let first = loop {
+                if let Some(lock) = FileLock::try_exclusive(&path).unwrap() {
+                    break lock;
+                }
+            };
+            drop(first);
+            match FileLock::try_exclusive(&path).unwrap() {
+                Some(lock) => drop(lock),
+                None => held_after_drop += 1,
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for spawner in spawners {
+            spawner.join().unwrap();
+        }
+        assert_eq!(held_after_drop, 0, "lock still held right after drop");
     }
 }
 
