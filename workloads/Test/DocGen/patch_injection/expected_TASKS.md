@@ -1,15 +1,12 @@
 # patch_injection — ETNA Tasks
 
-Total tasks: 4
+Total tasks: 1
 
 ## Task Index
 
-| Task | Variant | Framework | Property | Witness |
-|------|---------|-----------|----------|---------|
+| Task | Variant | Strategy | Property | Witness |
+|------|---------|----------|----------|---------|
 | 001 | `ac_patched_0000000_1` | proptest | `Matches` | `b"aaab"` |
-| 002 | `ac_patched_0000000_1` | quickcheck | `Matches` | `b"aaab"` |
-| 003 | `ac_patched_0000000_1` | crabcheck | `Matches` | `b"aaab"` |
-| 004 | `ac_patched_0000000_1` | hegel | `Matches` | `b"aaab"` |
 
 ## Witness Catalog
 

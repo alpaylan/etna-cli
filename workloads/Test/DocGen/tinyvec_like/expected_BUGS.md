@@ -20,10 +20,10 @@ Total mutations: 2
 
 ## Framework Coverage
 
-| Property | proptest | quickcheck | crabcheck | hegel |
-|----------|---------:|-----------:|----------:|------:|
-| `ArrayvecDebugMatchesSlice` | ✓ | ✓ | ✓ | ✓ |
-| `SwapRemoveLastReturnsTail` | ✓ | ✓ | ✓ | ✓ |
+| Property | proptest |
+|----------|---------:|
+| `ArrayvecDebugMatchesSlice` | ✓ |
+| `SwapRemoveLastReturnsTail` | ✓ |
 
 ## Bug Details
 
