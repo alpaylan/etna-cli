@@ -172,3 +172,17 @@ as the trial's result, with its counts. Otherwise the trial is recorded as
 
 Setup and build steps are capped at two hours each by default; pass
 `--params build_timeout=SECONDS` to change that (`0` for no limit).
+
+### Seeds
+
+A step that contains `${seed}` gets a seed for each trial: a non-negative
+integer below 2^31, so every framework can take it as a 32-bit int. The seed
+is derived from the trial's identity (language, workload, mutations, task,
+mode, trial number) and a base seed, `--params seed=N` (default 0). Rerunning
+the same trial gives the same seed, different trials get different seeds, and
+changing `N` gives a fresh set. The seed is recorded in the trial's metric as
+`seed`.
+
+Steps that don't use `${seed}` are unaffected, and their metrics have no
+`seed`, because ETNA can't vouch for a seed the framework never received.
+Adapters opt in by passing `${seed}` to their framework's seed option.
