@@ -190,14 +190,14 @@ pub(crate) fn run() -> anyhow::Result<()> {
             ExperimentCommand::Show {
                         name,
                     } => commands::experiment::show::invoke(mgr, name),
-            ExperimentCommand::Compare { name: _, tests, by, only, ground_truth, shrink_mode, within, figure, confidence, bootstrap, store } => {
+            ExperimentCommand::Compare { name: _, tests, by, only, ground_truth, shrink_mode, include_baseline, within, figure, confidence, bootstrap, store } => {
                 let mut experiment = experiment.unwrap();
                 if let Some(path) = store {
                     experiment.store = path;
                 }
                 commands::experiment::compare::invoke(
                     experiment,
-                    commands::experiment::compare::CompareOptions { tests, by, within, figure, confidence, bootstrap, only, ground_truth, shrink_mode },
+                    commands::experiment::compare::CompareOptions { tests, by, within, figure, confidence, bootstrap, only, ground_truth, shrink_mode, include_baseline },
                 )
             }
             ExperimentCommand::Check { name: _, tests, params, no_run, max_replays } => {
@@ -277,8 +277,14 @@ pub(crate) fn run() -> anyhow::Result<()> {
             WorkloadCommand::Build { experiment: _, workload, params } => {
                 commands::workload::build::invoke(experiment.unwrap(), workload, params)
             }
-            WorkloadCommand::Test { experiment: _, workload, mutations, timeout, params } => {
-                commands::workload::test::invoke(experiment.unwrap(), workload, mutations, timeout, params)
+            WorkloadCommand::Test { experiment: _, workload, mutations, strategy, property, seed, timeout, params } => {
+                commands::workload::test::invoke(
+                    experiment.unwrap(),
+                    workload,
+                    commands::workload::test::Selection { mutations, strategy, property, seed },
+                    timeout,
+                    params,
+                )
             }
             WorkloadCommand::Site { out, catalog } => commands::workload::site::invoke(out, catalog),
         },
@@ -428,6 +434,10 @@ enum ExperimentCommand {
         /// Only trials run with this shrink mode (default, none, fixed)
         #[clap(long, default_value = "default")]
         shrink_mode: String,
+        /// Pool trials on the unmutated program into the comparison
+        /// (by default they are reported separately)
+        #[clap(long)]
+        include_baseline: bool,
         /// The fields that identify a task (trials are paired and stratified by these)
         #[clap(long, num_args = 1.., value_delimiter = ' ', default_values_t = vec!["workload".to_string(), "property".to_string(), "mutations".to_string(), "mode".to_string()])]
         within: Vec<String>,
@@ -660,6 +670,15 @@ enum WorkloadCommand {
         /// Apply these mutations (and test only the tasks declared for them)
         #[clap(long = "mutation")]
         mutations: Vec<String>,
+        /// Only this strategy's tasks
+        #[clap(long)]
+        strategy: Option<String>,
+        /// Only this property (to replay a trial; needn't be in etna.toml)
+        #[clap(long)]
+        property: Option<String>,
+        /// Pass this exact seed, as recorded in a trial's `seed`, to replay it
+        #[clap(long)]
+        seed: Option<u64>,
         /// Per-task timeout in seconds
         #[clap(long, default_value_t = 10.0)]
         timeout: f64,

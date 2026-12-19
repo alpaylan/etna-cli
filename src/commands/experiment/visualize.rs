@@ -124,14 +124,9 @@ fn sum_metrics<'a>(
         acc.0 += count_field(m, "discards")?;
         acc.1 += count_field(m, "tests")?;
         acc.2 += count_field(m, "shrinks")?;
-        let time = m
-            .data
-            .get("time")
-            .and_then(serde_json::Value::as_str)
-            .with_context(|| format!("metric has no string 'time' field: {m:?}"))?;
-        acc.3 += crate::duration::parse(time)
-            .with_context(|| format!("failed to parse time {time:?} for metric: {m:?}"))?
-            .as_secs_f64();
+        acc.3 += crate::analysis::trial_seconds(m)
+            .map_err(|e| anyhow::anyhow!("{e} for metric: {m:?}"))?
+            .with_context(|| format!("metric has no 'time' (or 'time_s') field: {m:?}"))?;
     }
     Ok(acc)
 }

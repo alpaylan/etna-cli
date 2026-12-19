@@ -11,28 +11,64 @@ use crate::{
     workload::WorkloadManifest,
 };
 
+/// What to run: every declared task, or one picked out to replay a trial.
+pub struct Selection {
+    pub mutations: Vec<String>,
+    /// Only this strategy's tasks.
+    pub strategy: Option<String>,
+    /// Only this property (it needn't be declared in etna.toml).
+    pub property: Option<String>,
+    /// The exact seed to pass, as recorded in a trial's `seed`.
+    pub seed: Option<u64>,
+}
+
 /// `etna workload test`: a smoke test of a workload. Run each of its tasks
 /// once, on the unmutated program or under `--mutation`, into a scratch
 /// store, and print what each one reported. The experiment's store is not
-/// touched.
+/// touched. `--strategy`, `--property` and `--seed` narrow it to one task
+/// with one seed, which replays a stored trial (#92).
 pub fn invoke(
     experiment: ExperimentMetadata,
     workload: String,
-    mutations: Vec<String>,
+    selection: Selection,
     timeout: f64,
     params: Vec<(String, String)>,
 ) -> anyhow::Result<()> {
+    let Selection {
+        mutations,
+        strategy,
+        property,
+        seed,
+    } = selection;
     let wl = driver::load_workload(&experiment, &workload)?;
     let manifest = WorkloadManifest::read(&wl.dir)?;
-    let params: HashMap<String, String> = params.into_iter().collect();
+    let mut params: HashMap<String, String> = params.into_iter().collect();
+    if let Some(seed) = seed {
+        params.insert("trial_seed".into(), seed.to_string());
+    }
+    let replaying = property.is_some() || seed.is_some();
 
     let mut tasks = Vec::new();
-    for t in tests_from_manifest(&manifest)? {
+    if let Some(p) = &property {
+        let mut task = HashMap::new();
+        task.insert("property".to_string(), Value::from(p.as_str()));
+        if let Some(s) = &strategy {
+            task.insert("strategy".to_string(), Value::from(s.as_str()));
+        }
+        tasks.push(task);
+    }
+    for t in tests_from_manifest(&manifest)?
+        .into_iter()
+        .filter(|_| property.is_none())
+    {
         if !mutations.is_empty() && !mutations.iter().all(|m| t.mutations.contains(m)) {
             continue;
         }
         for task in t.tasks {
-            if !tasks.contains(&task) {
+            let strategy_ok = strategy
+                .as_deref()
+                .is_none_or(|s| task.get("strategy").and_then(Value::as_str) == Some(s));
+            if strategy_ok && !tasks.contains(&task) {
                 tasks.push(task);
             }
         }
@@ -111,6 +147,23 @@ pub fn invoke(
             }
         };
         println!("  {label}: {line}");
+        // Replaying one trial: show everything the runner reported.
+        if let (true, Some(m)) = (replaying, m) {
+            println!(
+                "    {}",
+                serde_json::to_string_pretty(&m.data)
+                    .unwrap_or_default()
+                    .replace('\n', "\n    ")
+            );
+        }
+    }
+    if replaying {
+        if let Some((commit, dirty)) = crate::git_driver::source_state(&wl.dir) {
+            println!(
+                "  (ran at workload commit {commit}{}; check it against the trial's workload_commit)",
+                if dirty { ", with uncommitted changes" } else { "" }
+            );
+        }
     }
     if let Some(e) = error {
         println!("  run error: {e:#}");

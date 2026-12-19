@@ -549,4 +549,7 @@ fn steps_that_use_seed_get_a_reproducible_per_trial_seed() {
     assert_eq!(distinct.len(), 3, "trials share a seed: {first:?}");
     assert_eq!(run(vec![]), first, "a rerun must reproduce the seeds");
     assert_ne!(run(vec![("seed".into(), "7".into())]), first);
+    // `trial_seed` replays a recorded trial: that seed exactly, every trial.
+    let exact = run(vec![("trial_seed".into(), "123456789".into())]);
+    assert!(exact.iter().all(|(_, s)| *s == 123_456_789), "{exact:?}");
 }

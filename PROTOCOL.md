@@ -181,7 +181,8 @@ is derived from the trial's identity (language, workload, mutations, task,
 mode, trial number) and a base seed, `--params seed=N` (default 0). Rerunning
 the same trial gives the same seed, different trials get different seeds, and
 changing `N` gives a fresh set. The seed is recorded in the trial's metric as
-`seed`.
+`seed`. `--params trial_seed=N` passes N itself to every trial instead, to
+replay one recorded trial; `etna workload test --seed N` does this.
 
 Steps that don't use `${seed}` are unaffected, and their metrics have no
 `seed`, because ETNA can't vouch for a seed the framework never received.
@@ -263,6 +264,9 @@ counts differs between frameworks. For example, QuickCheck counts every
 shrink attempt, while Hedgehog counts accepted shrinks. Etna passes the
 value through as given. The Haskell workloads read it as `ETNA_SHRINKS`,
 e.g. `"env": { "ETNA_SHRINKS": "${shrink_budget}" }` on the solve step.
+
+A result's time is `time` (a duration such as `"1.5ms"`, or a number of
+seconds), or `time_s` (seconds).
 
 A result line may report the shrinking phase with these optional fields.
 `etna experiment compare` analyses them when they are present:
