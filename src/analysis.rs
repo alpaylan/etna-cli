@@ -56,18 +56,35 @@ pub(crate) fn trial_of(m: &Metric) -> Option<Trial> {
         return None;
     }
     let solved = is_solved(m);
-    let recorded = m
-        .data
-        .get("time")
-        .and_then(Value::as_str)
-        .and_then(|t| crate::duration::parse(t).ok())
-        .map(|d| d.as_secs_f64());
+    let recorded = trial_seconds(m).ok().flatten();
     let time = match (solved, recorded) {
         (_, Some(t)) => t,
         (false, None) => m.data.get("timeout").and_then(Value::as_f64)?,
         (true, None) => return None,
     };
     Some(Trial { time, solved })
+}
+
+/// A trial's recorded time in seconds: `time` as a duration string
+/// (`"1.5ms"`) or a number of seconds, else `time_s` (seconds; the Lean
+/// runners report it). `Ok(None)` when neither is there, `Err` when one is
+/// there but malformed.
+pub(crate) fn trial_seconds(m: &Metric) -> Result<Option<f64>, String> {
+    match m.data.get("time") {
+        Some(Value::String(t)) => {
+            return crate::duration::parse(t)
+                .map(|d| Some(d.as_secs_f64()))
+                .map_err(|e| format!("unparseable time {t:?}: {e}"));
+        }
+        Some(Value::Number(n)) => return Ok(n.as_f64()),
+        Some(Value::Null) | None => {}
+        Some(other) => return Err(format!("time is neither a duration nor a number: {other}")),
+    }
+    match m.data.get("time_s") {
+        Some(Value::Number(n)) => Ok(n.as_f64()),
+        Some(Value::Null) | None => Ok(None),
+        Some(other) => Err(format!("time_s is not a number: {other}")),
+    }
 }
 
 /// One step of a Kaplan–Meier curve: just after `time`, the estimated
@@ -310,6 +327,38 @@ mod tests {
     }
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
+    }
+
+    fn metric(data: serde_json::Value) -> Metric {
+        Metric {
+            data: data.as_object().unwrap().clone(),
+            hash: String::new(),
+        }
+    }
+
+    /// Regression (#91): Lean runners report `time_s` (seconds) and no
+    /// `time`, so every trial of theirs that found the bug was dropped.
+    #[test]
+    fn trial_time_from_time_or_time_s() {
+        let lean =
+            metric(serde_json::json!({"status": "FoundBug", "mutations": ["m"], "time_s": 0.25}));
+        assert_eq!(
+            trial_of(&lean),
+            Some(Trial {
+                time: 0.25,
+                solved: true
+            })
+        );
+        let num =
+            metric(serde_json::json!({"status": "found_bug", "mutations": ["m"], "time": 1.5}));
+        assert_eq!(trial_of(&num).map(|t| t.time), Some(1.5));
+        let dur =
+            metric(serde_json::json!({"status": "found_bug", "mutations": ["m"], "time": "2ms"}));
+        assert_eq!(trial_of(&dur).map(|t| t.time), Some(0.002));
+        let bad = metric(serde_json::json!({"time": "soon"}));
+        assert!(trial_seconds(&bad).is_err());
+        let none = metric(serde_json::json!({"status": "found_bug", "mutations": ["m"]}));
+        assert_eq!(trial_of(&none), None);
     }
 
     /// The textbook example: events at 1, 3 and 5, censored at 2 and 4.

@@ -117,8 +117,10 @@ impl Step {
                 if let Some(step) = options.get(guard) {
                     return step.decide(params, tags);
                 }
-                tracing::info!("Guard '{guard}' not found in options {options:?}, trying tags");
-                tracing::info!("Available tags: {tags:?}");
+                // The normal path for workloads that group strategies by
+                // tag, so not worth more than a debug line per step (#93).
+                tracing::debug!("guard '{guard}' is not an option key; resolving it through tags");
+                tracing::trace!("options {options:?}, tags {tags:?}");
                 let tags_ = tags
                     .iter()
                     .filter_map(|(k, v)| if v.contains(guard) { Some(k) } else { None })

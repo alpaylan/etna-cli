@@ -190,6 +190,9 @@ fn visualize_emits_figure_files() {
     let header = csv.lines().next().unwrap();
     assert!(header.ends_with("time,solved,trials"), "{header}");
 
+    // solve_test runs on the unmutated program: by default such trials are
+    // reported apart and left out of the comparison (#92), so there's
+    // nothing to compare...
     etna()
         .args([
             "experiment",
@@ -202,8 +205,46 @@ fn visualize_emits_figure_files() {
             "50",
         ])
         .assert()
+        .failure()
+        .stdout(predicates::str::contains("On the unmutated program"))
+        .stdout(predicates::str::contains("1 trial(s), 0 failed"));
+    // ...unless they're pooled in.
+    etna()
+        .args([
+            "experiment",
+            "compare",
+            "--name",
+            "viz",
+            "--tests",
+            "solve_test",
+            "--bootstrap",
+            "50",
+            "--include-baseline",
+        ])
+        .assert()
         .success()
         .stdout(predicates::str::contains("solve rate"));
+    // A trial can be replayed on its own, with an exact seed.
+    etna()
+        .args([
+            "workload",
+            "test",
+            "--experiment",
+            "viz",
+            "T1",
+            "--strategy",
+            "bespoke",
+            "--property",
+            "noop",
+            "--seed",
+            "42",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "property=noop strategy=bespoke: passed",
+        ))
+        .stdout(predicates::str::contains("ran at workload commit"));
     for f in ["compare_summary.csv", "compare_km.csv", "compare_km.svg"] {
         assert!(figures.join(f).exists(), "{f} not written");
     }

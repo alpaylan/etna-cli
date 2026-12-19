@@ -65,6 +65,9 @@ pub(crate) struct RunConfig {
     /// Base seed from `--params seed=N` (or the test's params); each trial's
     /// seed is derived from it. See [`trial_seed`].
     pub(crate) seed: Option<u64>,
+    /// A seed to pass as is (`--params trial_seed=N`), for replaying one
+    /// recorded trial; otherwise each trial's seed derives from `seed`.
+    pub(crate) exact_seed: Option<u64>,
     pub(crate) mode: Mode,
     /// For Cross mode only: producer target + its on-disk path. None for other modes.
     pub(crate) producer: Option<TargetPath>,
@@ -611,7 +614,9 @@ fn dispatch_step(
     let mut context = build_context(run_config, trial);
     let seeded;
     let step = if step.contains(SEED_PLACEHOLDER) {
-        let seed = trial_seed(run_config, trial);
+        let seed = run_config
+            .exact_seed
+            .unwrap_or_else(|| u64::from(trial_seed(run_config, trial)));
         let mut s = step.clone();
         s.replace(SEED_PLACEHOLDER, &seed.to_string());
         context.insert("seed".to_owned(), Value::from(seed));
@@ -1925,6 +1930,19 @@ pub(crate) fn run_experiment(
 
             // `seed` is the base for per-trial seeds, not a literal to
             // substitute, so take it out before steps are realized.
+            // `trial_seed` replays one trial: its seed is used as given.
+            let exact_seed = match params.remove("trial_seed") {
+                None => None,
+                Some(v) => match v.parse::<u64>() {
+                    Ok(seed) => Some(seed),
+                    Err(_) => {
+                        task_failures.push(format!(
+                            "task {task_strings:?}: --params trial_seed must be a non-negative integer, got '{v}'"
+                        ));
+                        continue;
+                    }
+                },
+            };
             let seed = match params.remove("seed") {
                 None => None,
                 Some(v) => match v.parse::<u64>() {
@@ -1994,6 +2012,7 @@ pub(crate) fn run_experiment(
                 short_circuit,
                 parallel,
                 seed,
+                exact_seed,
                 mode: test.mode.clone(),
                 producer: producer_path.clone(),
                 consumer_test: consumer_test.clone(),
@@ -2060,6 +2079,21 @@ pub(crate) fn run_experiment(
 /// (some frameworks exit 1 when a property fails) is recorded by that
 /// result alone; an `Aborted` metric is added only when it reported nothing,
 /// so a trial never gets both.
+/// Bytes of each stream kept for a bug found on the unmutated program.
+const OUTPUT_KEEP: usize = 32 * 1024;
+
+/// The last `max` bytes of `s`, on a char boundary, marked when cut.
+fn tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[... {start} bytes cut ...]\n{}", &s[start..])
+}
+
 fn log_process_lines(
     status: Option<std::process::ExitStatus>,
     stdout_lines: &[String],
@@ -2098,6 +2132,26 @@ fn log_process_lines(
         merged.remove("counterexample");
         // Runtime JSON should win over context defaults when keys overlap.
         merged.extend(json);
+        // A bug "found" on the unmutated program is either an unknown bug
+        // or a false positive. Keep what the runner printed, so it can be
+        // judged even if a rerun doesn't reproduce it (#92).
+        let unmutated = context
+            .get("mutations")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.is_empty());
+        let found =
+            crate::open_pbt_format::Outcome::of(merged.get("status").and_then(Value::as_str))
+                == crate::open_pbt_format::Outcome::FoundBug;
+        if unmutated && found && !merged.contains_key("output") {
+            merged.insert(
+                "output".to_owned(),
+                Value::String(format!(
+                    "--- stdout ---\n{}\n--- stderr ---\n{}",
+                    tail(&stdout, OUTPUT_KEEP),
+                    tail(&stderr, OUTPUT_KEEP)
+                )),
+            );
+        }
         store.push(Metric {
             data: merged.clone(),
             hash: experiment_hash.to_string(),
@@ -2499,6 +2553,33 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(store.metrics.len(), 1);
         assert_eq!(store.metrics[0].data["status"], "foundbug");
+    }
+
+    /// #92: a bug "found" on the unmutated program keeps the runner's
+    /// output; one found under a mutation doesn't need to.
+    #[cfg(unix)]
+    #[test]
+    fn baseline_failures_keep_the_runner_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let out = vec![
+            "generating...".to_string(),
+            r#"{"status":"found_bug","counterexample":"(E)"}"#.to_string(),
+        ];
+        let err = vec!["warning: something".to_string()];
+        let mut ctx = Object::new();
+        ctx.insert("mutations".into(), serde_json::json!([]));
+        log_process_lines(Some(exit(0)), &out, &err, &mut store, "h", &ctx).unwrap();
+        let kept = store.metrics[0].data["output"].as_str().unwrap();
+        assert!(
+            kept.contains("generating...") && kept.contains("warning: something"),
+            "{kept}"
+        );
+
+        ctx.insert("mutations".into(), serde_json::json!(["m_1"]));
+        log_process_lines(Some(exit(0)), &out, &err, &mut store, "h", &ctx).unwrap();
+        assert!(!store.metrics[1].data.contains_key("output"));
+        assert_eq!(tail("abcdef", 3), "[... 3 bytes cut ...]\ndef");
     }
 
     #[cfg(unix)]

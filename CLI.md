@@ -234,6 +234,18 @@ It prints, and writes under `figures/`:
   (`<figure>_km.svg`).
 
 Aborted trials are left out and counted; `etna experiment check` lists them.
+A trial that found the bug but reports no time (neither `time` nor
+`time_s`) can't be placed on a curve; such trials are counted and reported
+as left out.
+
+Trials on the unmutated program (`mutations = []`) have no bug to find, so
+by default they're left out of the comparison and reported apart: per
+strategy, how many ran and each one that reported a bug anyway. A bug there
+is either an unknown bug in the "correct" program or a false positive. The
+report lists each with its property, seed, workload commit and
+counterexample, and the `etna workload test` command that replays it. The
+store also keeps the runner's output for such trials, under `output`.
+`--include-baseline` pools these trials into the comparison instead.
 
 #### Shrinking
 
@@ -362,9 +374,17 @@ Usage: etna workload test [OPTIONS] <WORKLOAD>
 Options:
   -e, --experiment <EXPERIMENT>
       --mutation <VARIANT>         # repeatable
+      --strategy <STRATEGY>        # only this strategy's tasks
+      --property <PROPERTY>        # only this property (needn't be in etna.toml)
+      --seed <N>                   # pass exactly this seed, as recorded in a trial's `seed`
       --timeout <SECONDS>          # default: 10
       --params <KEY=VALUE>
 ```
+
+With `--property` and `--seed` (plus `--strategy`, and `--mutation` if the
+trial had one), it replays a stored trial. It prints the runner's full
+result, and the workload commit it ran at, to check against the trial's
+`workload_commit`.
 
 ### `workload list`
 

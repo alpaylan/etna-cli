@@ -50,6 +50,9 @@ pub struct CompareOptions {
     /// Only trials run with this shrink mode (`shrink_mode`; trials that
     /// don't record one count as `default`).
     pub shrink_mode: String,
+    /// Pool trials on the unmutated program with the mutated ones. By
+    /// default they are left out of the comparison and reported apart.
+    pub include_baseline: bool,
 }
 
 /// A field's value as a label: strings bare, anything else as JSON.
@@ -76,6 +79,65 @@ fn fmt_ci((lo, hi): (Option<f64>, Option<f64>)) -> String {
         None => "unbounded".into(),
     };
     format!("[{}, {hi}]", fmt_time(lo))
+}
+
+/// A trial on the unmutated program (no mutations).
+fn is_baseline(m: &crate::store::Metric) -> bool {
+    m.data
+        .get("mutations")
+        .and_then(Value::as_array)
+        .is_none_or(|a| a.is_empty())
+}
+
+/// Per strategy, how many trials ran on the unmutated program, and each
+/// one that reported a bug there, with what it takes to replay it.
+fn baseline_report(
+    baseline: &[&crate::store::Metric],
+    by: &str,
+    task_of: &dyn Fn(&crate::store::Metric) -> String,
+) -> String {
+    if baseline.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "\nOn the unmutated program (left out of the comparison above; --include-baseline pools them in):\n",
+    );
+    let mut per: BTreeMap<String, (usize, Vec<&crate::store::Metric>)> = BTreeMap::new();
+    for m in baseline {
+        let e = per.entry(label(m.data.get(by))).or_default();
+        e.0 += 1;
+        if outcome(m) == Outcome::FoundBug {
+            e.1.push(m);
+        }
+    }
+    for (strategy, (n, failed)) in &per {
+        let _ = writeln!(text, "  {strategy}: {n} trial(s), {} failed", failed.len());
+        for m in failed {
+            let field = |k: &str| {
+                m.data
+                    .get(k)
+                    .map(|v| label(Some(v)))
+                    .unwrap_or_else(|| "-".into())
+            };
+            let mut cex = field("counterexample");
+            if cex.chars().count() > 200 {
+                cex = cex.chars().take(200).collect::<String>() + "…";
+            }
+            let _ = writeln!(
+                text,
+                "    FAILED {} trial {} seed {} at {}{}: counterexample {cex}\n      an unknown bug or a false positive; replay it with `etna workload test {} --strategy {strategy} --property {} --seed {}`",
+                task_of(m),
+                field("trial"),
+                field("seed"),
+                field("workload_commit"),
+                if m.data.get("workload_dirty") == Some(&Value::Bool(true)) { " (dirty)" } else { "" },
+                field("workload"),
+                field("property"),
+                field("seed"),
+            );
+        }
+    }
+    text
 }
 
 /// Trials per compared value, then per task.
@@ -123,8 +185,20 @@ pub fn invoke(experiment: ExperimentMetadata, options: CompareOptions) -> anyhow
             .join(" ")
     };
 
+    // Trials on the unmutated program have no bug to find, so they don't
+    // belong in a time-to-failure comparison; a failure there is either an
+    // unknown bug or a false positive, and is reported on its own (#92).
+    let (baseline, metrics): (Vec<&crate::store::Metric>, Vec<&crate::store::Metric>) =
+        if options.include_baseline {
+            (vec![], metrics)
+        } else {
+            metrics.into_iter().partition(|m| is_baseline(m))
+        };
+    let baseline_text = baseline_report(&baseline, &options.by, &task_of);
+
     let mut grouped: Grouped = BTreeMap::new();
     let mut aborted: BTreeMap<String, usize> = BTreeMap::new();
+    let mut untimed_solved = 0usize;
     for m in &metrics {
         let key = label(m.data.get(&options.by));
         let task = task_of(m);
@@ -136,11 +210,22 @@ pub fn invoke(experiment: ExperimentMetadata, options: CompareOptions) -> anyhow
                 .or_default()
                 .push(t),
             None if outcome(m) == Outcome::Aborted => *aborted.entry(key).or_default() += 1,
+            None if outcome(m) == Outcome::FoundBug => untimed_solved += 1,
             None => {}
         }
     }
+    if untimed_solved > 0 {
+        tracing::warn!(
+            "{untimed_solved} trial(s) that found the bug have no usable time (`time` or `time_s`) \
+             and are left out of the comparison"
+        );
+    }
     if grouped.is_empty() {
-        anyhow::bail!("no usable trials in the selected tests (all aborted, or without times)");
+        print!("{baseline_text}");
+        anyhow::bail!(
+            "no usable trials on mutated programs in the selection (all aborted, without times, \
+             or on the unmutated program; --include-baseline pools those in)"
+        );
     }
 
     let figures = experiment.path.join("figures");
@@ -148,6 +233,12 @@ pub fn invoke(experiment: ExperimentMetadata, options: CompareOptions) -> anyhow
         .with_context(|| format!("Failed to create {}", figures.display()))?;
     let report = render(&grouped, &aborted, &options);
     print!("{}", report.text);
+    if untimed_solved > 0 {
+        println!(
+            "({untimed_solved} trial(s) that found the bug had no `time` or `time_s` and were left out)"
+        );
+    }
+    print!("{baseline_text}");
     if super::compare_shrinking::reports_shrinking(&metrics) {
         let shrink = super::compare_shrinking::report(
             &metrics,
@@ -576,6 +667,7 @@ mod tests {
             only: vec![],
             ground_truth: vec![],
             shrink_mode: "default".into(),
+            include_baseline: false,
         };
         let r = render(&grouped, &BTreeMap::new(), &options);
         assert!(r.text.contains("fast vs slow (5 task(s))"), "{}", r.text);
