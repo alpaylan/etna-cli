@@ -41,6 +41,15 @@ pub struct CompareOptions {
     pub confidence: f64,
     /// Bootstrap resamples for the median intervals.
     pub bootstrap: usize,
+    /// Compare only these values of `by` (e.g. one generator family);
+    /// empty compares every value.
+    pub only: Vec<String>,
+    /// Strategies whose smallest counterexamples are the ground-truth
+    /// minima for shrinking (e.g. an exhaustive `Lean`).
+    pub ground_truth: Vec<String>,
+    /// Only trials run with this shrink mode (`shrink_mode`; trials that
+    /// don't record one count as `default`).
+    pub shrink_mode: String,
 }
 
 /// A field's value as a label: strings bare, anything else as JSON.
@@ -73,26 +82,52 @@ fn fmt_ci((lo, hi): (Option<f64>, Option<f64>)) -> String {
 type Grouped = BTreeMap<String, BTreeMap<String, Vec<Trial>>>;
 
 pub fn invoke(experiment: ExperimentMetadata, options: CompareOptions) -> anyhow::Result<()> {
-    if options.tests.is_empty() {
-        anyhow::bail!("No tests provided. Pass the test files to compare with --tests.");
-    }
     if !(options.confidence > 0.0 && options.confidence < 1.0) {
         anyhow::bail!("--confidence must be between 0 and 1, e.g. 0.95");
     }
     let mut store = Store::new(experiment.store.clone())?;
     store.load_metrics()?;
-    let metrics = select_metrics(&experiment, &store, &options.tests)?;
+    // Without --tests, every solve-mode trial in the store.
+    let all: Vec<&crate::store::Metric> = if options.tests.is_empty() {
+        store
+            .metrics
+            .iter()
+            .filter(|m| m.data.get("mode").and_then(Value::as_str) == Some("solve"))
+            .collect()
+    } else {
+        select_metrics(&experiment, &store, &options.tests)?
+    };
+    let all: Vec<&crate::store::Metric> = all
+        .into_iter()
+        .filter(|m| {
+            m.data
+                .get("shrink_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                == options.shrink_mode
+        })
+        .collect();
+    let metrics: Vec<&crate::store::Metric> = all
+        .iter()
+        .copied()
+        .filter(|m| {
+            options.only.is_empty() || options.only.contains(&label(m.data.get(&options.by)))
+        })
+        .collect();
+    let task_of = |m: &crate::store::Metric| {
+        options
+            .within
+            .iter()
+            .map(|f| format!("{f}={}", label(m.data.get(f))))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
 
     let mut grouped: Grouped = BTreeMap::new();
     let mut aborted: BTreeMap<String, usize> = BTreeMap::new();
     for m in &metrics {
         let key = label(m.data.get(&options.by));
-        let task = options
-            .within
-            .iter()
-            .map(|f| format!("{f}={}", label(m.data.get(f))))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let task = task_of(m);
         match trial_of(m) {
             Some(t) => grouped
                 .entry(key)
@@ -113,6 +148,38 @@ pub fn invoke(experiment: ExperimentMetadata, options: CompareOptions) -> anyhow
         .with_context(|| format!("Failed to create {}", figures.display()))?;
     let report = render(&grouped, &aborted, &options);
     print!("{}", report.text);
+    if super::compare_shrinking::reports_shrinking(&metrics) {
+        let shrink = super::compare_shrinking::report(
+            &metrics,
+            &all,
+            &options.by,
+            &task_of,
+            &options.ground_truth,
+            &options.only,
+            1.0 - options.confidence,
+            &experiment,
+        );
+        print!("{}", shrink.text);
+        let mut files = vec![
+            (
+                format!("{}_shrinking.csv", options.figure),
+                shrink.trials_csv,
+            ),
+            (
+                format!("{}_shrinking_stats.md", options.figure),
+                shrink.stats_md,
+            ),
+        ];
+        for (metric, svg) in shrink.ccps {
+            files.push((format!("{}_ccp_{metric}.svg", options.figure), svg));
+        }
+        for (name, body) in files {
+            let path = figures.join(&name);
+            std::fs::write(&path, body)
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            println!("wrote {}", path.display());
+        }
+    }
     for (name, body) in [
         (
             format!("{}_summary.csv", options.figure),
@@ -506,6 +573,9 @@ mod tests {
             figure: "cmp".into(),
             confidence: 0.95,
             bootstrap: 200,
+            only: vec![],
+            ground_truth: vec![],
+            shrink_mode: "default".into(),
         };
         let r = render(&grouped, &BTreeMap::new(), &options);
         assert!(r.text.contains("fast vs slow (5 task(s))"), "{}", r.text);

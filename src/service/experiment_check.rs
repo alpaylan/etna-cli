@@ -213,6 +213,7 @@ fn builtin_params(mode: &Mode) -> BTreeSet<String> {
         "experiment",
         "hash",
         "seed",
+        "shrink_budget",
     ]
     .into_iter()
     .map(String::from)

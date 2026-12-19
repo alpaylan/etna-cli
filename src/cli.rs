@@ -190,14 +190,14 @@ pub(crate) fn run() -> anyhow::Result<()> {
             ExperimentCommand::Show {
                         name,
                     } => commands::experiment::show::invoke(mgr, name),
-            ExperimentCommand::Compare { name: _, tests, by, within, figure, confidence, bootstrap, store } => {
+            ExperimentCommand::Compare { name: _, tests, by, only, ground_truth, shrink_mode, within, figure, confidence, bootstrap, store } => {
                 let mut experiment = experiment.unwrap();
                 if let Some(path) = store {
                     experiment.store = path;
                 }
                 commands::experiment::compare::invoke(
                     experiment,
-                    commands::experiment::compare::CompareOptions { tests, by, within, figure, confidence, bootstrap },
+                    commands::experiment::compare::CompareOptions { tests, by, within, figure, confidence, bootstrap, only, ground_truth, shrink_mode },
                 )
             }
             ExperimentCommand::Check { name: _, tests, params, no_run, max_replays } => {
@@ -410,12 +410,24 @@ enum ExperimentCommand {
         /// [default: current directory]
         #[clap(short, long)]
         name: Option<String>,
-        /// Test file stems whose results to compare
+        /// Test file stems whose results to compare [default: every
+        /// solve-mode trial in the store]
         #[clap(short, long, value_parser, num_args = 1.., value_delimiter = ' ')]
         tests: Vec<String>,
         /// The field whose values are compared
         #[clap(long, default_value = "strategy")]
         by: String,
+        /// Compare only these values of --by (e.g. one generator family)
+        #[clap(long, num_args = 1.., value_delimiter = ' ')]
+        only: Vec<String>,
+        /// Strategies whose smallest counterexamples are the ground-truth
+        /// minima for shrinking (e.g. an exhaustive one); without them, the
+        /// workloads' etna.toml witnesses
+        #[clap(long, num_args = 1.., value_delimiter = ' ')]
+        ground_truth: Vec<String>,
+        /// Only trials run with this shrink mode (default, none, fixed)
+        #[clap(long, default_value = "default")]
+        shrink_mode: String,
         /// The fields that identify a task (trials are paired and stratified by these)
         #[clap(long, num_args = 1.., value_delimiter = ' ', default_values_t = vec!["workload".to_string(), "property".to_string(), "mutations".to_string(), "mode".to_string()])]
         within: Vec<String>,
