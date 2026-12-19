@@ -371,6 +371,11 @@ pub(crate) fn run(
     params.insert("mutations".to_string(), run_config.mutations.join(","));
     params.insert("experiment".to_string(), run_config.experiment_name.clone());
     params.insert("hash".to_string(), run_config.experiment_hash.clone());
+    // How much a framework may shrink: `default` (its own cap), `none`, or
+    // a number. Workloads pass it on, e.g. as ETNA_SHRINKS in a step's env.
+    params
+        .entry("shrink_budget".to_string())
+        .or_insert_with(|| "default".to_string());
     if let Some(prod) = &run_config.producer {
         params.insert("producer_language".to_string(), prod.language.clone());
         params.insert(

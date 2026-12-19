@@ -253,3 +253,24 @@ property over the inputs and prints a result line, like `solve` does.
 For `experiment check` and `run --crosscheck` to replay found bugs, a
 `solve` step's `counterexample` must be in that same format, so the `test`
 step can read it back.
+
+### Shrinking
+
+A step can take `${shrink_budget}`: `default` (the framework's own cap,
+also used when `--params shrink_budget=...` isn't given), `none` (no
+shrinking), or a number N (the framework's cap set to N). What the cap
+counts differs between frameworks. For example, QuickCheck counts every
+shrink attempt, while Hedgehog counts accepted shrinks. Etna passes the
+value through as given. The Haskell workloads read it as `ETNA_SHRINKS`,
+e.g. `"env": { "ETNA_SHRINKS": "${shrink_budget}" }` on the solve step.
+
+A result line may report the shrinking phase with these optional fields.
+`etna experiment compare` analyses them when they are present:
+
+| Field | Meaning |
+|---|---|
+| `pre_counterexample` | the failing input as first found, before shrinking (same format as `counterexample`) |
+| `time_pre_failure` | seconds until the first failure |
+| `time_shrinking` | seconds spent shrinking |
+| `shrinking_passed` / `shrinking_failed` / `shrinking_discarded` | shrink candidates on which the property held / still failed / whose precondition failed |
+| `shrink_mode` | `default`, `none` or `fixed`, as the workload applied it |

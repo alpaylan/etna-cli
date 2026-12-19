@@ -235,6 +235,41 @@ It prints, and writes under `figures/`:
 
 Aborted trials are left out and counted; `etna experiment check` lists them.
 
+#### Shrinking
+
+When the trials report shrinking (`pre_counterexample`, `time_shrinking`;
+see PROTOCOL.md), `compare` also evaluates the shrinkers, following
+*Evaluating Shrinking* (Keles, Miao, Lampropoulos, Haskell Symposium 2026):
+
+- **Ground truth:** for each task, the smallest counterexamples that the
+  `--ground-truth` strategies found (typically an exhaustive enumerator
+  such as LeanCheck), or otherwise the task's `witnesses` in the workload's
+  etna.toml.
+- **Per trial that found the bug:**
+  - `ted-to-gt`: the tree edit distance (Zhang–Shasha) from the shrunk
+    counterexample to the nearest ground-truth minimum;
+  - `cex-size`: the shrunk counterexample's size;
+  - `time-shrinking-ms`: the shrinking time;
+  - `ms-per-edit`: shrinking time per unit of distance removed;
+  - `bug-finding-time-ms`: the time before the failure;
+  - the share of shrink candidates that still failed (sample efficiency).
+- **Per metric:** the Friedman test across tasks on per-task medians. When
+  it rejects, Holm-corrected pairwise Wilcoxon signed-rank tests, with
+  matched-pairs rank-biserial effect sizes. These follow scipy 1.17, and
+  reproduce the paper's tables exactly.
+- **Files:**
+  - `<figure>_shrinking.csv`: per-trial measurements;
+  - `<figure>_shrinking_stats.md`: the test tables;
+  - `<figure>_ccp_<metric>.svg`: cumulative count plots.
+
+```text
+      --only <VALUES>...           # compare only these --by values, e.g. one generator family
+      --ground-truth <STRATEGY>... # e.g. Lean LeanRev
+      --shrink-mode <MODE>         # default: default  | default | none | fixed
+```
+
+Without `--tests`, `compare` uses every solve-mode trial in the store.
+
 ### `experiment visualize-json`
 
 Render a bucket chart from a pre-computed JSON file.

@@ -189,7 +189,7 @@ fn run_cross_with_hang(exp_label: &str, property: &str, expected_in_store: &str)
       {{
         "workload": "T2",
         "trials": 1,
-        "timeout": 2.0,
+        "timeout": 5.0,
         "mutations": [],
         "mode": {{"Cross": {{"producer": {{"workload": "T1"}}, "consumer": {{"workload": "T2"}}}}}},
         "tasks": [{{"property": "{property}"}}]

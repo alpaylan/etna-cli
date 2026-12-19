@@ -2,6 +2,7 @@ pub mod amend_test;
 pub mod check;
 pub mod clone;
 pub mod compare;
+pub mod compare_shrinking;
 pub mod create_test;
 pub mod list;
 pub mod new;
